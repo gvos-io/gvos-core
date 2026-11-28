@@ -4,6 +4,9 @@ All notable changes to gvos-core follow this file. Format: Keep a Changelog; ver
 
 ## [Unreleased]
 
+### Added — MCP-1 shipped (2026-11-28)
+- `internal/mcp` + `cmd/gvos-mcp`: the AI-agent face is real. JSON-RPC 2.0 over HTTP POST (streamable-HTTP shape, hand-rolled — zero SDK dependency, the churn-isolation was the design's stated reason for the separate process), 9 tools: the 6 read tools (balance/accounts/cdrs/usage/quote/route-preview), `originate_call` with FORCED `Idempotency-Key: mcp-<n>` (agent retries cannot double-dial), `call_status`, `cancel_call`. Auth passes through per call (`_meta.gvos_key`) — the process holds no credentials; tool errors surface as isError content, not protocol errors. E2e-tested against a real in-process core: initialize handshake, tools/list, read round trip, originate→cancel lifecycle, error-envelope semantics.
+
 ### Added — Go SDK surface + MCP design (Phase E, 2026-11-28)
 - **sdk (Go) grown from the 4-method tenant stub to the real surface**: typed error envelope (`*APIError` with the stable codes + `IsCode`), all verbs via one `do`, tenant write plane (`ProvisionChild` with the one-time SIP credential, `Allocate` transfer), origination (`Originate` with Idempotency-Key, `CallStatus`, `CancelCall`), and a generic `Pager[T]` cursor walker for every list face. E2e-tested against a real in-process server (provision→allocate→originate→status→cancel→error-envelope round trip, incl. the INVALID_STATE 409).
 - `docs/mcp-interface-design.md`: MCP face for AI agents — 8-tool first batch (read-heavy + originate/cancel with forced idempotency keys), independent `gvos-mcp` process (SSE + stdio), auth passes through to the existing ACL (zero new auth model), schemas generated from the openapi registry, money-touching tools deferred behind a confirmation-flow design. Slices MCP-1/2/3.

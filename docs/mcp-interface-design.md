@@ -48,7 +48,7 @@ AI 代理 ←(SSE/stdio)→ gvos-mcp ←(HTTP+Bearer)→ gv-core :8080
 
 | 期 | 内容 | 判定 |
 |---|---|---|
-| MCP-1 | `cmd/gvos-mcp` + 8 工具 + SSE + schema 生成 | MCP inspector 连通，工具调用 e2e（对内存 server） |
+| MCP-1 | ~~cmd/gvos-mcp + 工具 + SSE~~ **已交付 2026-11-28**：internal/mcp（JSON-RPC over HTTP POST，零依赖手写）+ cmd/gvos-mcp + 9 工具（6 读 + originate/call_status/cancel，originate 强制幂等）| e2e 全绿：握手/tools-list/读往返/originate→cancel 生命周期/错误即内容（对真 core 进程）|
 | MCP-2 | stdio 模式 + 代理侧 key 透传协议文档 | 至少一个主流代理框架（Claude/自研）接入验证 |
 | MCP-3 | 充值等写工具（含确认流：工具返回 pending confirmation，二次调用确认） | 安全评审过 |
 
