@@ -32,7 +32,7 @@
 2. **新库 ipallow 空表 = default-deny**：冒烟 403。已用 admin API 补 CIDR；冷启动 90s fail-open 窗口设计按预期工作。
 3. **demo-gw（SIPp UAS）是软上限**：17k/20k 档约 0.02-0.1% 的 503 追溯为 SIPp watchdog 自保护（单 UAS 实例累计扛 6 万+通），非 gvos 侧瓶颈。生产测法应多 UAS 分片。
 4. **BYE 后 rtpengine `query` 噪声**：`--delete-delay 5` 时窗内 QoS 查询报 "Unknown call-id" 万级 ERROR——无通话影响（成功率/对账不受损），但污染日志；候选改进：QoS 查询前置到 200 应答路径（已在该路径）+ BYE 路径容忍该错误（现状即容忍，仅日志噪声）。
-5. **9000 并发未撞 7500 媒体端口池理论硬顶**：hold60 的 SIPp 侧不收流，RTPengine 锚定是轻量端口对而非每通 4 端口满占。本报告的 2 万线是信令+计费面口径——与昆石"2 万并发线"的标称口径一致（其 1 万线带媒体是另一档）。**B 线功能基线（2026-11-26 已补）**：SRTP e2e PASS、G722↔PCMU 转码 PASS、录音 pcap spool PASS；带真实双向媒体的端口池饱和压测与 recording-daemon MP3（需 `xt_RTPENGINE`）仍属后续宿主/内核环境项，不改变本报告的 2 万线口径。
+5. **9000 并发未撞 7500 媒体端口池理论硬顶**：hold60 的 SIPp 侧不收流，RTPengine 锚定是轻量端口对而非每通 4 端口满占。本报告的 2 万线是信令+计费面口径——与昆石"2 万并发线"的标称口径一致（其 1 万线带媒体是另一档）。**B 线功能基线（2026-11-26 已补；2026-11-28 复测在新代码栈（5005bae，17 提交）上三项全 PASS 零回归）**：SRTP e2e PASS、G722↔PCMU 转码 PASS、录音 pcap spool PASS（50,818 文件在池）；带真实双向媒体的端口池饱和压测与 recording-daemon MP3（需 `xt_RTPENGINE`）仍属后续宿主/内核环境项，不改变本报告的 2 万线口径。**媒体面生产化 checklist 见 `docs/media-production-readiness.md`（2026-11-28 新增）。**
 
 ## 3. 与旧实测/竞对标称的对照
 
