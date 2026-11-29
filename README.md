@@ -23,37 +23,46 @@
 
 ## 核心能力
 
-| 域 | 能力 |
-|---|---|
-| **计费引擎** | 前缀最长匹配（10 万条费率 133ns/次）、时段窗口（夜间/周内；跨时段不拆分、无节假日）、步长 60+6 / 6+6 / 1+1 / N+M、首步价/增量价 |
-| **账户体系** | 租户→多级代理→账户树；**Mode A 叶子扣款**（只预锁/结算主叫叶子，上级仅并发/CPS）；后付账户 |
-| **实时风控** | 频次/日成本/地区准入规则（block/alert）、黑白名单（前缀索引 220ns/次）、余额耗尽强制拆线；`GVOS_RISK_MODE` |
-| **信令边缘** | Kamailio 6.1.5 + nats 模块：鉴权 htable 缓存、IP 准入、异步 bill-lock RPC（suspend/resume 4 分片回复消费）、重传吸收、网关门限故障切换 |
-| **媒体面** | RTPengine 26.3.1.4 用户态转发（端口池 30k）、录音管道（pcap→MP3→OSS）、20 万注册实测承载 |
-| **事件总线** | NATS JetStream 3 节点 R3：CDR 流、审计流、拆线指令队列、Webhook 分发（NAK 重投 + MaxDeliver 防毒丸）、多副本配置广播 |
-| **租户自助面** | `/v1/tenant/*`：me/accounts/cdrs/stats/packages/webhooks——API key 按 tenant_id 强制过滤（逃逸测试覆盖） |
-| **Webhook 契约** | v1 版本化信封（{v,event,occurred_at,tenant,seq,data}）、Stripe 风格 HMAC 签名、at-least-once + 幂等键、SSRF 门（https+公网强制） |
-| **可观测** | Prometheus `/metrics`（呼叫/RPC 直方图/账务写入/总线健康）+ Grafana 预置面板 + 告警规则（计费停滞/zombie/总线故障） |
-| **套餐引擎** | 日/月免费额度、折扣、最低消费，按周期计数；`GVOS_PKG_MODE`（list_price / open） |
-| **AI 语音** | 通话媒体流 WebSocket 出站 + DashScope ASR 桥接（实时转写） |
-| **迁移工具** | `gvos-migrate` 四步流水线（extract/validate/plan/load），从旧系统 CSV 导入账户/费率 |
+### 计费与账户
+
+- **计费引擎**：前缀最长匹配（10 万条费率 133ns/次）、时段窗口（夜间/周内；跨时段不拆分、无节假日）、步长 60+6 / 6+6 / 1+1 / N+M、首步价/增量价
+- **账户体系**：租户→多级代理→账户树；**Mode A 叶子扣款**（只预锁/结算主叫叶子，上级仅并发/CPS）；后付账户
+- **套餐引擎**：日/月免费额度、折扣、最低消费，按周期计数；`GVOS_PKG_MODE`（list_price / open）
+- **对账不变量**：金额定点化（ADR-0003），CDR 与账本逐分对账持续验证
+
+### 实时风控
+
+- 频次/日成本/地区准入规则（block/alert），`GVOS_RISK_MODE` 可调
+- 黑白名单前缀索引（220ns/次）
+- 余额耗尽触发**强制拆线**——指令走总线队列，执行器宕机不丢
+
+### 信令与媒体边缘
+
+- Kamailio 6.1.5 + nats 模块：鉴权 htable 缓存、IP 准入、异步 bill-lock RPC（suspend/resume 4 分片回复消费）、重传吸收、网关门限故障切换
+- RTPengine 26.3.1.4 用户态转发（端口池 30k）、录音管道（pcap→MP3→OSS）、20 万注册实测承载
+
+### 事件驱动与集成
+
+- **NATS JetStream 3 节点 R3**：CDR 流、审计流、拆线指令队列、Webhook 分发（NAK 重投 + MaxDeliver 防毒丸）、多副本配置广播——**计费应答永不等待数据库**
+- **Webhook 契约**：v1 版本化信封、Stripe 风格 HMAC 签名、at-least-once + 幂等键、SSRF 门（https+公网强制）
+- **租户自助面**：`/v1/tenant/*`——me / accounts / cdrs / stats / packages / webhooks，API key 按 tenant_id 强制过滤（逃逸测试覆盖）
+- **AI 语音**：通话媒体流 WebSocket 出站 + DashScope ASR 桥接（实时转写）
+- **可观测**：Prometheus `/metrics` + Grafana 预置面板 + 告警规则（计费停滞/zombie/总线故障）
+
+### 迁移工具
+
+`gvos-migrate` 四步流水线（extract/validate/plan/load），从旧系统 CSV 导入账户/费率。
 
 ## 架构
 
-```
-┌───────────────────── 控制平面（自研，Go）×N ───────────────────┐
-│  账户/叶子计费 │ 费率 │ 风控 │ 套餐 │ CDR/审计/账本 │ 管理 API   │
-│  Redis: 余额/准入/callmeta·callsettled（跨副本结算兜底）        │
-└──────────┬──────────────────────────┬─────────────────────────┘
-           │ HTTP / NATS RPC(bill-lock) │ NATS JetStream（事件/广播）
-┌──────────▼──────────┐    ┌───────────▼──────────────────────────┐
-│ Kamailio ×N (信令)   │    │ durable: CDRW / AUDIT / TEARDOWN /   │
-│ RTPengine ×M (媒体)  │    │ WEBHOOKS；cfg.reload + gateway-snapshot│
-└─────────────────────┘    └───────────┬──────────────────────────┘
-                                ┌──────▼──────┐
-                                │ PostgreSQL  │ (+ settings kv)
-                                └─────────────┘
-```
+![gvos 架构总览](docs/images/architecture-overview.svg)
+
+**分层要点**：
+
+- **控制平面自研（Go）×N 副本**：账户/叶子计费、费率、风控、套餐、CDR/审计/账本、管理 API；Redis 承载余额/准入/callmeta（跨副本结算兜底）
+- **信令/媒体边缘（开源）**：Kamailio ×N + RTPengine ×M，经 HTTP / bill-lock RPC 与控制面交互
+- **事件总线（NATS JetStream）**：durable 消费者 CDRW / AUDIT / TEARDOWN / WEBHOOKS + cfg.reload 配置广播
+- **PostgreSQL**：配置/账务/CDR 权威（+ settings kv）
 
 多副本部署：**Call-ID 粘性为主路径**；粘性失效或滚动发布时 peer 用 Redis
 `callmeta`/`callsettled` 做一次 `remote-settle`（详见 [运维手册 §6](docs/operations-manual.md)）。
@@ -75,6 +84,10 @@ curl -s -X POST -d '{"call_id":"c1","duration":66}' :8080/v1/call/end
 go test ./...
 ```
 
+演示电话在 RPC 档位 A 下的完整链路：
+
+![呼叫建立链路](docs/images/call-setup-tier-a.svg)
+
 ## 实测基准
 
 **开发机**（Windows Docker Desktop，全栈含信令+媒体+计费）与**阿里云 ECS 4 核**（同机 loadgen 口径），方法与原始数据见 [docs/bench/](docs/bench/)：
@@ -93,6 +106,8 @@ go test ./...
 
 `-nats <url>` 开启后所有状态变化流经总线（JetStream stream `GVOS`；`gvos.svc.*` 服务面不进流）：
 
+![事件总线拓扑](docs/images/event-bus-topology.svg)
+
 | Subject | 类型 | 用途 |
 |---|---|---|
 | `gvos.cdr.completed` | 事件 | CDR 流 → CDRW 落库 / WEBHOOKS 分发（可各自回放） |
@@ -103,19 +118,31 @@ go test ./...
 
 ## 已知限制（诚实声明）
 
+### 数据与计费语义
+
 - **单租户（demo tenant）形态**：所有账户共用写死的 `demo` 费率表，CDR 的 `tenant_id` 为常量；账户上的 `rate_group` 字段只存不用。多租户数据模型（每租户独立费率组/账户树/CDR 归属）是尚未实现的功能，不是配置项
 - 计费语义为 **Mode A 叶子扣款**（只动主叫叶子余额；上级不分摊同额预扣）。时长费率按起呼时刻取一次（跨时段不拆分、无节假日）
-- **单机 2 万并发线已验证**（2026-11-26 阶梯压测 1k→20k 七档，CDR↔ledger 逐分零漂移、PDD p99 65ms @20k，见 [capacity ladder](docs/bench/capacity-ladder-2026-11-26.md)）；另有 100CPS 全栈/20 万注册既有实测（[bench10 2026-11-22](docs/bench/bench10-report-2026-11-22.md)）；300CPS+ 需 loadgen 与被测栈分离复测；**DID 呼入终结（被叫方计费）已交付并 e2e 验证**（[设计文档](docs/did-inbound-design.md)）
+- 历史数据注意：**2026-11 修复前的 CDR/账本金额在 PG 里放大了一万倍**（`money.Amount` 以定点整数直写 NUMERIC）。修复后新写入正常；旧库需按 ÷10^4 修正或重建（对账口径见运维手册 §1.1）
+- 套餐「最低消费」只有差额计算（`MinSpendShortfall`），周期收尾的自动补扣未实现
+
+### 容量与部署
+
+- **单机 2 万并发线已验证**（2026-11-26 阶梯压测 1k→20k 七档，CDR↔ledger 逐分零漂移、PDD p99 65ms @20k，见 [capacity ladder](docs/bench/capacity-ladder-2026-11-26.md)）；另有 100CPS 全栈/20 万注册既有实测（[bench10 2026-11-22](docs/bench/bench10-report-2026-11-22.md)）；300CPS+ 需 loadgen 与被测栈分离复测
 - 多副本运行时状态（余额/并发/CPS/风控滑窗/套餐用量/注册镜像）已收口 Redis（`GVOS_REDIS_URL`；未配置 = 单副本内存语义）；计费门 fail-closed，风控/套餐可用 `GVOS_RISK_MODE` / `GVOS_PKG_MODE` 切换。无 Redis 的 PG 模式：通话结算会同步扣减 `accounts.credit`（2026-11 修复），但充值/结算并发量大时仍建议配 Redis
 - **gv-core 多副本已解禁（粘性 + 远程结算）**：热路径呼叫态仍在本机 map（Interim/拆线），生产须 **Call-ID LB 粘性**；粘性失效时 Redis `callmeta`/`callsettled` 兜底单次结算（架构压测 4000 通双结算 0）。结算锁按「Call-ID + 起呼时刻」区分通话实例（Call-ID 复用设备不再丢结算）
-- 历史数据注意：**2026-11 修复前的 CDR/账本金额在 PG 里放大了一万倍**（`money.Amount` 以定点整数直写 NUMERIC）。修复后新写入正常；旧库需按 ÷10^4 修正或重建（对账口径见运维手册 §1.1）
-- 演示凭据在 `deploy/.env.example`（`cp` 到 gitignored 的 `deploy/.env`）；compose/k8s 清单不再内嵌口令。**生产必须更换**（见 [operations manual](docs/operations-manual.md)）；k8s 用 `gvos-secrets` / `nats-auth`（见 `deploy/k8s/secrets.example.yaml`）
 - 生产节点需设 `net.core.rmem_default=4MB`（UDP 缓冲，实测 416KB 在 200CPS 丢 401）
 - K8s 形态清单：RTPengine/Kamailio hostNetwork、节点 sysctl initContainer、安全组收敛 28080/Grafana
+
+### 凭据与安全
+
+- 演示凭据在 `deploy/.env.example`（`cp` 到 gitignored 的 `deploy/.env`）；compose/k8s 清单不再内嵌口令。**生产必须更换**（见 [operations manual](docs/operations-manual.md)）；k8s 用 `gvos-secrets` / `nats-auth`（见 `deploy/k8s/secrets.example.yaml`）
 - TLS 证书未随仓库分发，部署时自签：`openssl req -x509 -newkey rsa:2048 -nodes -keyout kamailio-key.pem -out kamailio-cert.pem -days 365 -subj "/CN=gvos.local"`
-- SRTP/DTLS：rtpengine 编译内置、配置面就绪，E2E 验证待媒体客户端（pjsua 或 WebRTC 软电话，规程见 [docs/srtp-dtls-verification-plan.md](docs/srtp-dtls-verification-plan.md)）
 - admin/tenant API 已内置限流（默认 100 burst/20 rps，`GVOS_RATE_BURST`/`GVOS_RATE_RPS` 可调，0=关）；`ul.dump/ul.lookup` RPC 在 20 万条目下有缺陷（重注册数据完好）；dev 凭证一旦被使用会打 `gvos_dev_credentials_total` 指标并触发 critical 告警
-- 套餐「最低消费」只有差额计算（`MinSpendShortfall`），周期收尾的自动补扣未实现
+
+### 未完成验证
+
+- **DID 呼入终结（被叫方计费）已交付并 e2e 验证**（[设计文档](docs/did-inbound-design.md)）
+- SRTP/DTLS：rtpengine 编译内置、配置面就绪，E2E 验证待媒体客户端（pjsua 或 WebRTC 软电话，规程见 [docs/srtp-dtls-verification-plan.md](docs/srtp-dtls-verification-plan.md)）
 
 ## 文档
 
