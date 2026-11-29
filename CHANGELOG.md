@@ -4,6 +4,10 @@ All notable changes to gvos-core follow this file. Format: Keep a Changelog; ver
 
 ## [Unreleased]
 
+### Added — DTLS-SRTP (U5, 2026-11-28)
+- GVOS_SRTP_DTLS compose switch: kamailio renders DTLS=passive in all three rtpengine offer sites when set (default stays the historical SDES flags — both modes verified live on the same stack, dual-mode handshake both ways). The entry-point substitution caught a classic en route: a | separator typo in the sed block (unterminated expression, restart-loop) — found by container-level bisect.
+- test/srtp/run-pjsua-dtls.sh: e2e with a hard evidence chain — pjsua --srtp-keying=1 fingerprint offer, real playback audio (PCM16 tone.wav; pjsua rejects 8-bit WAV), tcpdump in rtpengine's network namespace (bridge unicast is invisible to side containers), dominant-packet-size assertion (SRTP PCMU+tag = 230B; plaintext = 182B; DTLS records vary). Both SDES and DTLS keyings PASS on the default and the DTLS-enabled stack.
+
 ### Added — media production readiness (B-line closeout, 2026-11-28)
 - B-line three baselines re-verified on the new-code stack (17 commits past v0.5.0): SRTP e2e PASS, G722↔PCMU transcode PASS, recording pcap spool PASS (50,818 files) — zero media-plane regression across the API-surface work.
 - `docs/media-production-readiness.md`: the production checklist — kernel-form gaps (xt_RTPENGINE, daemon MP3, kernel-throughput bench) vs userspace gaps (real-media capacity ladder, Opus, DTLS-SRTP, recording lifecycle, media observability panel) vs cross-cutting (multi-rtpengine load sharing, SLO alerts, port-pool-exhaustion drill), each with precondition and pass criterion. Closes handoff item #7 (capacity-ladder media caveat now points here).

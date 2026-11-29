@@ -31,7 +31,7 @@
 | U2 | Opus 转码 | mr26 转码器集无 Opus/ILBC；pjsua 侧需 libopus 重建 | e2e 脚本扩 Opus 用例 |
 | U3 | 录音文件生命周期闭环 | pcap spool 已有；删除/retention API 已交付（A2），daemon MP3 后接 recpipe | 60 天录音从生成到清理全链 |
 | U4 | 媒体流可观测面板 | `/v1/admin/media/stats` API 已交付（A1）；Grafana 无媒体面板 | 面板：活跃流数 / RTT budget / 丢包 |
-| U5 | DTLS-SRTP（非 SDES） | 当前 SDES；SBC 级对标要 DTLS | rtpengine `DTLS=passive` offer 双侧 e2e |
+| ~~U5 DTLS-SRTP~~ ✅ 已交付（2026-11-28） | GVOS_SRTP_DTLS=1 开关：Kamailio offer 渲染 DTLS=passive（默认 SDES 兼容保留）；pjsua --srtp-keying=1 指纹 offer 经 rtpengine --dtls-passive 终结 | test/srtp/run-pjsua-dtls.sh 双模式全 PASS（rtpengine netns 抓包证据链：230B SRTP 加密媒体 + 网关腿镜像） |
 
 ### 2.3 横切（两种形态都要）
 

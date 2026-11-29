@@ -63,9 +63,25 @@ if [ -z "$DB_URL" ]; then
     exit 1
 fi
 
+# SRTP mode (U5): SDES (default) or DTLS. In DTLS mode the offer keeps
+# the offerer's RTP/SAVP and rtpengine runs the DTLS handshake (its
+# --dtls-passive listener + auto-generated certificate); the answer
+# carries no DTLS suppression. In SDES mode the historical flags stay:
+# force RTP/AVP toward the gateway peer, answer-path restores SAVP.
+# Empty GVOS_SRTP_DTLS must NOT enable the mode (same existence-vs-
+# truthiness trap as GVOS_MEDIA_OFF above).
+SRTP_OFFER="RTP/AVP DTLS=off"
+SRTP_ANSWER="DTLS=off"
+if [ -n "${GVOS_SRTP_DTLS:-}" ]; then
+    SRTP_OFFER="DTLS=passive"
+    SRTP_ANSWER=""
+fi
+
 sed -e "s/@NODE@/$NODE_SAFE/g" \
     -e "s|@NATS_URL@|$NATS_FIRST|g" \
     -e "s|@DB_URL@|$DB_URL|g" \
+    -e "s|@SRTP_OFFER@|$SRTP_OFFER|g" \
+    -e "s|@SRTP_ANSWER@|$SRTP_ANSWER|g" \
     "$CFG_SRC" > "$CFG_RUN"
 
 exec kamailio -DD -E -f "$CFG_RUN" "$@"

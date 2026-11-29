@@ -189,6 +189,9 @@ services:
       # rtpengine_manage so capacity runs measure the control plane
       # alone. Pass through GVOS_BENCH_MEDIA_OFF from the host env.
       GVOS_MEDIA_OFF: "${GVOS_BENCH_MEDIA_OFF:-}"
+      # SRTP mode (U5): set GVOS_SRTP_DTLS=1 for DTLS-SRTP (rtpengine
+      # --dtls-passive handshake); default SDES stays for compat.
+      GVOS_SRTP_DTLS: "${GVOS_SRTP_DTLS:-}"
     ports:
       - "${GVOS_SIP_PORT:-15060}:5060/udp"
       - "${GVOS_SIP_PORT:-15060}:5060/tcp"
