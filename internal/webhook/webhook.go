@@ -89,7 +89,7 @@ func SetBackoff(schedule []time.Duration) error {
 		}
 	}
 	backoffMu.Lock()
-	defer backoffMu.RUnlock()
+	defer backoffMu.Unlock()
 	Backoff = append([]time.Duration(nil), schedule...)
 	return nil
 }
