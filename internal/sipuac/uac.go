@@ -85,9 +85,11 @@ func NewClient(opts Options) (*Client, error) {
 	if opts.LocalHost == "" {
 		opts.LocalHost = "127.0.0.1"
 	}
-	if opts.LocalPort == 0 {
-		opts.LocalPort = 5070
-	}
+	// Port 0 = kernel-assigned for the BIND, then announced in Via/Contact.
+	// (Flake found by the combined test runs: 0 as "use the 5070 default"
+	// collided whenever another package's client held 5070 — the default
+	// only applies when the caller explicitly leaves it unset AND we
+	// keep 0 for the kernel. Explicit ports still bind as given.)
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("0.0.0.0"), Port: opts.LocalPort})
 	if err != nil {
 		return nil, fmt.Errorf("sipuac: bind udp %d: %w", opts.LocalPort, err)

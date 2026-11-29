@@ -138,8 +138,10 @@ func (p *PG) TestResetRuntimeState(ctx context.Context) error {
 		`DELETE FROM settings WHERE key = 'gateways'`,
 		// integration-test fixtures share the throwaway schema; the
 		// ledger rows go first (FK balance_ledger→accounts).
-		`DELETE FROM balance_ledger WHERE account_id IN (SELECT id FROM accounts WHERE username LIKE 'p1pg-%' OR username LIKE 'restart%' OR username LIKE 'idem-%')`,
-		`DELETE FROM accounts WHERE username LIKE 'p1pg-%' OR username LIKE 'restart%' OR username LIKE 'idem-%'`,
+		`DELETE FROM balance_ledger WHERE account_id IN (SELECT id FROM accounts WHERE username LIKE 'p1pg-%' OR username LIKE 'restart%' OR username LIKE 'idem-%' OR username LIKE 'pggrp-%' OR username LIKE 'enb-%' OR username LIKE 'wdiag-%' OR username LIKE 'wfix-%' OR username LIKE 'sdk-%')`,
+		`DELETE FROM accounts WHERE username LIKE 'p1pg-%' OR username LIKE 'restart%' OR username LIKE 'idem-%' OR username LIKE 'pggrp-%' OR username LIKE 'enb-%' OR username LIKE 'wdiag-%' OR username LIKE 'wfix-%' OR username LIKE 'sdk-%'`,
+		`DELETE FROM rates WHERE group_id IN (SELECT id FROM rate_groups WHERE name = 'pggrp')`,
+		`DELETE FROM rate_groups WHERE name = 'pggrp'`,
 	} {
 		if _, err := p.pool.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("reset runtime state: %w", err)
