@@ -19,6 +19,7 @@ import (
 
 func issueKey(s *Server, role acl.Role, tenantID string) string {
 	plaintext, prefix, hash := acl.GenerateKey(role)
+	s.keysEverLoaded = true // P0-1: any minted key kills the legacy fallback
 	s.acl.Add(acl.Key{ID: prefix, TenantID: tenantID, Role: role, Prefix: prefix, Hash: hash})
 	return plaintext
 }

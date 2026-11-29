@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -100,6 +99,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		s.userIndex[req.Username] = id
 		s.cfgMu.Unlock()
 	}
+	s.dropAccountIndex()
 	s.dropTenantSet()
 	s.audit(r, "create", "account", id, nil,
 		map[string]any{"username": req.Username, "credit": req.Credit})
@@ -115,6 +115,13 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 			"postpaid": req.Postpaid, "credit": req.Credit,
 			"max_debt": acc.MaxDebt, "max_concurrent": acc.Concurrent, "max_cps": acc.CPS,
 			"low_balance": acc.LowBalance,
+			// enabled MUST ride the bus (bench bug #5, 2026-11-29): the
+			// publishing replica also subscribes to its own cfg.reload —
+			// a payload without this key applies Enabled=false over the
+			// just-Put(true) mirror, so every PG+bus create lands
+			// disabled and originate 403s (found by the API bench:
+			// writes face 0% success).
+			"enabled": acc.Enabled,
 		},
 	})
 	writeJSON(w, 201, map[string]any{
@@ -139,6 +146,15 @@ func (s *Server) handleTopUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reqAccountID := r.PathValue("id")
+	// P1-2 (api-audit): same username→id resolution as the sibling
+	// GET/PATCH/DELETE/ledger/tree/live routes — the money route must
+	// not be the one route that 404s on a username that GET accepts.
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[reqAccountID]
+	s.cfgMu.RUnlock()
+	if ok {
+		reqAccountID = mapped
+	}
 	if _, err := account.ParseID(reqAccountID); err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+reqAccountID)
 		return
@@ -215,17 +231,13 @@ func (s *Server) handleAccountList(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	accs, err := s.store.List()
-	if err != nil {
-		httpError(w, 500, err.Error())
-		return
-	}
+	accs := s.sortedAccounts()
 	q := r.URL.Query()
 	parentFilter := q.Get("parent_id")
 	rootOnly := q.Get("roots") == "1" || q.Get("roots") == "true"
 	needle := strings.ToLower(strings.TrimSpace(q.Get("q")))
 	if parentFilter != "" || rootOnly || needle != "" {
-		filtered := accs[:0:0]
+		filtered := make([]*account.Account, 0, len(accs)/4)
 		for _, a := range accs {
 			if a == nil {
 				continue
@@ -246,8 +258,6 @@ func (s *Server) handleAccountList(w http.ResponseWriter, r *http.Request) {
 		}
 		accs = filtered
 	}
-	// Stable order (Store.List is a map walk): by username, then page.
-	sort.Slice(accs, func(i, j int) bool { return accs[i].Username < accs[j].Username })
 	limit, offset := listPage(r, len(accs))
 	page := accs[offset : offset+limit]
 	next := ""
@@ -305,7 +315,10 @@ func (s *Server) handleAccountGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if mapped, ok := s.userIndex[id]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[id]
+	s.cfgMu.RUnlock()
+	if ok {
 		id = mapped // username → account id
 	}
 	acc, err := s.store.Get(id)
@@ -328,7 +341,10 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if mapped, ok := s.userIndex[id]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[id]
+	s.cfgMu.RUnlock()
+	if ok {
 		id = mapped
 	}
 	acc, err := s.store.Get(id)
@@ -455,7 +471,10 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if mapped, ok := s.userIndex[id]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[id]
+	s.cfgMu.RUnlock()
+	if ok {
 		id = mapped
 	}
 	acc, err := s.store.Get(id)
@@ -492,6 +511,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.store.Delete(id)
+	s.dropAccountIndex()
 	s.dropTenantSet()
 	// Drop stale username mappings pointing at the deleted account.
 	s.cfgMu.Lock()

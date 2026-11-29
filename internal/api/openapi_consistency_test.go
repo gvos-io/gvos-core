@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gvos-io/gvos-core/internal/webhook"
 )
 
 func TestOpenAPISpecRoutesAreRouted(t *testing.T) {
@@ -54,5 +56,24 @@ func TestOpenAPIConsistencyDetectorCatchesMissingRoute(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if !(rec.Code == 404 && strings.Contains(rec.Body.String(), "page not found")) {
 		t.Fatalf("detector premise broken: unrouted path answered %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// P1-1 guard: the served enum must equal the runtime authority — no
+// hand-maintained drift can come back.
+func TestWebhookEventEnumMatchesContract(t *testing.T) {
+	got := map[string]bool{}
+	for _, e := range webhookEventEnum {
+		got[e] = true
+	}
+	want := webhook.ContractSubjects()
+	if len(got) != len(want) {
+		t.Fatalf("enum %v ≠ contract %v", got, want)
+	}
+	for subj := range want {
+		name := strings.TrimPrefix(subj, "gvos.")
+		if !got[name] {
+			t.Fatalf("contract subject %s missing from served enum", subj)
+		}
 	}
 }

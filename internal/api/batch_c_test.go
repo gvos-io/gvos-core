@@ -5,11 +5,13 @@ package api
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/gvos-io/gvos-core/internal/billingdomain/account"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
+	"github.com/gvos-io/gvos-core/internal/shared/acl"
 )
 
 func TestAccountGetSingle(t *testing.T) {
@@ -122,7 +124,10 @@ func TestCDRListFiltersMemoryRing(t *testing.T) {
 func TestStatsCountsNoCallerBal(t *testing.T) {
 	s := NewServer()
 	h := MuxFor(s)
-	rec := doAdmin(t, h, "GET", "/v1/stats", nil)
+	// P1-8: /v1/stats is gated — the public subset carries the
+	// liveness numbers; the full topology (counts) rides the admin key.
+	admKey := issueKey(s, acl.RoleAdmin, "")
+	rec := doKey(t, h, admKey, "GET", "/v1/stats", nil)
 	if rec.Code != 200 {
 		t.Fatalf("stats = %d", rec.Code)
 	}
@@ -143,6 +148,15 @@ func TestStatsCountsNoCallerBal(t *testing.T) {
 	}
 	if body.CallerBal != nil {
 		t.Fatal("caller_bal must be gone (hardcoded demo account, dead in PG mode)")
+	}
+	// Unauthenticated: the probe subset only (no counts, no topology).
+	req := httptest.NewRequest("GET", "/v1/stats", nil)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req)
+	var pub map[string]any
+	_ = json.Unmarshal(rec2.Body.Bytes(), &pub)
+	if _, has := pub["counts"]; has {
+		t.Fatal("unauthenticated stats leaked the topology counts")
 	}
 }
 

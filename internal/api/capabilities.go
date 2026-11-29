@@ -20,7 +20,10 @@ func (s *Server) handleAccountTree(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if mapped, ok := s.userIndex[id]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[id]
+	s.cfgMu.RUnlock()
+	if ok {
 		id = mapped
 	}
 	chain, err := s.store.Chain(id)
@@ -39,7 +42,10 @@ func (s *Server) handleAccountLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if mapped, ok := s.userIndex[id]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[id]
+	s.cfgMu.RUnlock()
+	if ok {
 		id = mapped
 	}
 	acc, err := s.store.Get(id)
@@ -99,7 +105,10 @@ func (s *Server) handleRoutePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	group := "demo"
 	if req.AccountID != "" {
-		if mapped, ok := s.userIndex[req.AccountID]; ok {
+		s.cfgMu.RLock()
+		mapped, ok := s.userIndex[req.AccountID]
+		s.cfgMu.RUnlock()
+		if ok {
 			req.AccountID = mapped
 		}
 		if acc, err := s.store.Get(req.AccountID); err == nil && acc.RateGroup != "" {

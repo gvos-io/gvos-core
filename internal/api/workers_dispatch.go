@@ -691,6 +691,7 @@ func StartCfgReloadSubscriber(s *Server) {
 				log.Printf("CFG-RELOAD account apply failed (%s): %v", op.Account.ID, err)
 				return
 			}
+			s.dropAccountIndex()
 			if s.userIndex != nil {
 				s.cfgMu.Lock()
 				s.userIndex[op.Account.Username] = op.Account.ID

@@ -128,6 +128,10 @@ services:
       GVOS_REDIS_URL: "redis://redis:6379"
       GVOS_INTERNAL_TOKEN: "${GVOS_INTERNAL_TOKEN}"
       GVOS_LISTEN: ":8080"
+      # API rate limiter (admin/tenant planes): 0 disables — bench runs
+      # override; production tunes (defaults 100 burst / 20 rps).
+      GVOS_RATE_BURST: "${GVOS_RATE_BURST:-}"
+      GVOS_RATE_RPS: "${GVOS_RATE_RPS:-}"
     volumes:
       - ./tls:/etc/gvos/tls:ro
     ports:

@@ -22,7 +22,10 @@ import (
 // subtree, excluding the tenant root itself (a tenant's own balance is
 // funded from above; it reallocates downward only).
 func (s *Server) tenantScopedAccount(w http.ResponseWriter, tenantID, id string) (*account.Account, bool) {
-	if mapped, ok := s.userIndex[id]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[id]
+	s.cfgMu.RUnlock()
+	if ok {
 		id = mapped
 	}
 	acc, err := s.store.Get(id)
@@ -260,6 +263,7 @@ func (s *Server) handleTenantAccountCreate(w http.ResponseWriter, r *http.Reques
 			"id": childID, "username": req.Username, "name": req.Name,
 			"parent_id": id.TenantID, "rate_group": rateGroup,
 			"postpaid": false, "credit": creditAmt.String(),
+			"enabled": true, // bench bug #5: must ride the bus (self-apply overwrites without it)
 		},
 	})
 	writeJSON(w, 201, map[string]any{

@@ -61,6 +61,7 @@ func (s *Server) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.keysEverLoaded = true // P0-1: from the first minted key on, the legacy constant can never come back
 	s.acl.Add(key)
 	s.emitKeysRefresh()
 	s.audit(r, "create", "api_key", prefix, nil, map[string]any{"role": role, "tenant_id": tenant})

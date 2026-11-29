@@ -264,8 +264,18 @@ func TestStatsNatsOff(t *testing.T) {
 	s := NewServer()
 	srv := httptest.NewServer(MuxFor(s))
 	defer srv.Close()
-	code, stats := get(t, srv.URL+"/v1/stats")
-	if code != 200 || stats["nats"] != "off" {
+	// P1-8: the topology rides the internal token; the unauthenticated
+	// face is the liveness subset only.
+	req, _ := http.NewRequest("GET", srv.URL+"/v1/stats", nil)
+	req.Header.Set("X-GVOS-Internal", "test-internal-token")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var stats map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&stats)
+	if resp.StatusCode != 200 || stats["nats"] != "off" {
 		t.Errorf("stats = %v, want nats=off", stats)
 	}
 }

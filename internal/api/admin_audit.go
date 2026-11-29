@@ -54,7 +54,10 @@ func (s *Server) handleAccountLedger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if mapped, ok := s.userIndex[id]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[id]
+	s.cfgMu.RUnlock()
+	if ok {
 		id = mapped // username → account id
 	}
 	if _, err := s.store.Get(id); err != nil {

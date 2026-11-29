@@ -70,7 +70,9 @@ type Server struct {
 	gwMu           sync.Mutex                // serializes gateway full-set read-modify-write
 	feedsSpec      string                    // blocklist feed spec (admin face or boot env)
 	feedStop       func()                    // live feed-loop stop (nil = off)
+	accountIndex   []*account.Account        // sorted account snapshot cache (bench bug #7)
 	tenantSetCache map[string]tenantSetEntry // tenant→account-set cache (5s TTL)
+	keysEverLoaded bool                      // P0-1: legacy fallback dies once any key has existed
 	rateTables     map[string]*rate.Table    // per-group pricing (demo fallback; accounts price against their own rate_group)
 	gwBreaker      *gateway.Breaker          // online-gateway circuit breaker (CB-1)
 	origMu         sync.RWMutex              // origination resource state (below)
@@ -420,6 +422,7 @@ func NewPGServer(ctx context.Context, dsn string) (*Server, error) {
 			s.acl.Add(k)
 		}
 		if len(keys) > 0 {
+			s.keysEverLoaded = true // P0-1: legacy fallback never revives after this
 			log.Printf("loaded %d API keys", len(keys))
 		}
 	}
@@ -612,10 +615,31 @@ func (s *Server) handleEnd(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, body)
 }
 
-// handleStats is a monitoring hook (Prometheus comes later). The same
-// snapshot serves the gvos.svc.stats request/reply face (startStatsSvc).
+// handleStats is the ops snapshot (topology: worker names, NATS/Redis
+// state, counts). P1-8 (api-audit-2026-11-29): it is NOT a liveness
+// probe (that is /healthz, still open) — an unauthenticated caller
+// gets the two public numbers only; the full topology needs the
+// internal token or an admin/operator key. The gvos.svc.stats NATS
+// face serves the full snapshot to the edge as before.
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.statsBody())
+	if internalTokenOK(r) {
+		writeJSON(w, 200, s.statsBody())
+		return
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") && s.acl != nil {
+		if k, ok := s.acl.Lookup(strings.TrimPrefix(h, "Bearer ")); ok &&
+			(k.Role == acl.RoleAdmin || k.Role == acl.RoleOperator) {
+			writeJSON(w, 200, s.statsBody())
+			return
+		}
+	}
+	// Public probe subset: live_calls + liveness only.
+	s.cdrsMu.Lock()
+	cdrCount := len(s.cdrs)
+	s.cdrsMu.Unlock()
+	writeJSON(w, 200, map[string]any{
+		"live_calls": s.calls.Live(), "cdrs": cdrCount, "note": "full snapshot requires the internal token or an admin/operator key",
+	})
 }
 
 func (s *Server) statsBody() map[string]any {
@@ -840,7 +864,7 @@ func MuxFor(s *Server) http.Handler {
 	mux.HandleFunc("DELETE /v1/admin/dids/{number}", s.handleDIDDelete)
 
 	// Outbound webhooks (Phase D).
-	mux.HandleFunc("POST /v1/admin/webhooks", s.handleWebhookCreate)
+	mux.HandleFunc("POST /v1/admin/webhooks", s.withIdempotency(s.handleWebhookCreate)) // P1-9: retries must not mint double subscriptions
 	mux.HandleFunc("GET /v1/admin/webhooks", s.handleWebhookList)
 	mux.HandleFunc("PATCH /v1/admin/webhooks/{id}", s.handleWebhookPatch)
 	mux.HandleFunc("DELETE /v1/admin/webhooks/{id}", s.handleWebhookDelete)
@@ -861,7 +885,7 @@ func MuxFor(s *Server) http.Handler {
 	mux.HandleFunc("GET /v1/tenant/cdrs", s.handleTenantCDRs)
 	mux.HandleFunc("GET /v1/tenant/stats", s.handleTenantStats)
 	mux.HandleFunc("GET /v1/tenant/packages/usage", s.handleTenantPackageUsage)
-	mux.HandleFunc("POST /v1/tenant/webhooks", s.handleTenantWebhookCreate)
+	mux.HandleFunc("POST /v1/tenant/webhooks", s.withIdempotency(s.handleTenantWebhookCreate)) // P1-9
 	mux.HandleFunc("GET /v1/tenant/webhooks", s.handleTenantWebhookList)
 	mux.HandleFunc("DELETE /v1/tenant/webhooks/{id}", s.handleTenantWebhookDelete)
 	mux.HandleFunc("GET /v1/tenant/cdr-stream", s.handleTenantCDRStream)
@@ -1319,4 +1343,36 @@ func AttachRedis(s *Server, c *rds.Client) {
 	// run each exactly once.
 	s.regs.SetRegRedis(regtable.NewRegR(c))
 	s.redisLocks = true
+}
+
+// sortedAccounts serves the account list from a cached sorted snapshot
+// (bench bug #7: the per-request full List()+sort at 20k accounts was
+// ~2M allocs churn and drove p50 to the client timeout at 2k rps).
+// Invalidated wherever the account set changes (create/delete/bus
+// apply) via dropAccountIndex.
+func (s *Server) sortedAccounts() []*account.Account {
+	s.cfgMu.RLock()
+	if s.accountIndex != nil {
+		out := s.accountIndex
+		s.cfgMu.RUnlock()
+		return out
+	}
+	s.cfgMu.RUnlock()
+	all, err := s.store.List()
+	if err != nil || len(all) == 0 {
+		if err != nil {
+			return nil
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Username < all[j].Username })
+	s.cfgMu.Lock()
+	s.accountIndex = all
+	s.cfgMu.Unlock()
+	return all
+}
+
+func (s *Server) dropAccountIndex() {
+	s.cfgMu.Lock()
+	s.accountIndex = nil
+	s.cfgMu.Unlock()
 }

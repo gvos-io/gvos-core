@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/gvos-io/gvos-core/internal/shared/acl"
 )
 
 func doAdmin(t *testing.T, h http.Handler, method, path string, body any) *httptest.ResponseRecorder {
@@ -168,5 +170,30 @@ func TestWebhookMemoryModeSubscriptions(t *testing.T) {
 	}
 	if got := len(s.whDispatch.SubscriptionCount()); got != 0 {
 		t.Fatalf("dispatcher subscriptions after delete = %d, want 0", got)
+	}
+}
+
+// P0-1 (api-audit-2026-11-29): revoking every key must NOT revive the
+// legacy constant token on a process that once had keys.
+func TestLegacyTokenDiesAfterFirstKey(t *testing.T) {
+	s := NewServer()
+	h := MuxFor(s)
+
+	// Pre-first-key: the legacy constant works (bootstrap path).
+	if rec := doAdmin(t, h, "GET", "/v1/admin/rates", nil); rec.Code != 200 {
+		t.Fatalf("pre-key legacy = %d, want 200", rec.Code)
+	}
+	// Mint one key → the sentinel flips. Revoke by its real prefix
+	// (the plaintext and the prefix differ; list gives the prefix).
+	minted := NewTestKey(s, acl.RoleAdmin, "")
+	_ = minted
+	var prefix string
+	for _, k := range s.acl.List() {
+		prefix = k.Prefix
+	}
+	s.acl.Revoke(prefix)
+	// The legacy constant must now fail closed (503), not log in.
+	if rec := doAdmin(t, h, "GET", "/v1/admin/rates", nil); rec.Code != 503 {
+		t.Fatalf("post-revoke legacy = %d, want 503 fail-closed", rec.Code)
 	}
 }

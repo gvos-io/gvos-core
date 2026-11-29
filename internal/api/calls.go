@@ -82,7 +82,10 @@ func (s *Server) callIdentity(w http.ResponseWriter, r *http.Request) (identity,
 // scopedAccountFor resolves account_id (id or username) for the
 // caller: admin/operator → any account; tenant/agent → subtree only.
 func (s *Server) scopedAccountFor(w http.ResponseWriter, id identity, accountRef string) (*account.Account, bool) {
-	if mapped, ok := s.userIndex[accountRef]; ok {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[accountRef]
+	s.cfgMu.RUnlock()
+	if ok {
 		accountRef = mapped
 	}
 	acc, err := s.store.Get(accountRef)

@@ -155,8 +155,15 @@ func clientKey(r *http.Request) string {
 }
 
 func envInt(name string, def int) int {
-	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v != 0 {
-		return v
+	// NOTE: 0 must PASS THROUGH (the rate limiter's documented off
+	// switch is GVOS_RATE_BURST=0; the old "v != 0" guard silently
+	// swallowed it back to the default, so "disable" was impossible —
+	// found by the API bench, 2026-11-29). Only unset/invalid falls
+	// back to the default.
+	if raw := os.Getenv(name); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil {
+			return v
+		}
 	}
 	return def
 }

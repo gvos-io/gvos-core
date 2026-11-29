@@ -66,7 +66,14 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 		httpErrorC(w, 401, "UNAUTHORIZED", "unknown or revoked API key")
 		return false
 	}
-	// Legacy fallback: constant token only while no key is registered.
+	// Legacy fallback: ONLY before the first key ever loads (bootstrap).
+	// P0-1 (api-audit-2026-11-29): revoking every key is the compromise
+	// response — the fallback must NOT revive when Count() drops to 0
+	// on a process that once had keys. Fail-closed instead.
+	if s.acl != nil && s.keysEverLoaded && s.acl.Count() == 0 {
+		httpErrorC(w, 503, "NO_LIVE_KEYS", "all API keys revoked — mint a new key via the bootstrap path")
+		return false
+	}
 	if s.acl == nil || s.acl.Count() == 0 {
 		if presented == adminToken {
 			log.Printf("WARN admin auth via legacy constant token (no API keys registered; Phase B deprecation)")

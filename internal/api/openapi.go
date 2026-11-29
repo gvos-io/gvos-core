@@ -10,6 +10,10 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"sort"
+	"strings"
+
+	"github.com/gvos-io/gvos-core/internal/webhook"
 )
 
 // oasEndpoint is one public API entry.
@@ -127,11 +131,18 @@ var openAPIEndpoints = []oasEndpoint{
 	{"GET", "/healthz", "Liveness probe", "ops", false, nil},
 }
 
-// webhookEventEnum is the closed subscribable-event set
-// (webhook.ContractSubjects is the runtime authority; the contract
-// doc api-conventions §Webhook governs evolution).
-var webhookEventEnum = []string{
-	"cdr.completed", "call.teardown", "account.low_balance", "risk.blocked", "package.exhausted",
+// webhookEventEnum derives from the single authority (P1-1,
+// api-audit-2026-11-29: the hand-maintained copy had drifted — code
+// ships 6 events, this listed 5). Call it once at init.
+var webhookEventEnum = deriveWebhookEventEnum()
+
+func deriveWebhookEventEnum() []string {
+	out := make([]string, 0, len(webhook.ContractSubjects()))
+	for name := range webhook.ContractSubjects() {
+		out = append(out, strings.TrimPrefix(name, "gvos."))
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Shared query-parameter vocabulary (api-conventions §4 paging and
