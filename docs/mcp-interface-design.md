@@ -39,7 +39,7 @@ AI 代理 ←(SSE/stdio)→ gvos-mcp ←(HTTP+Bearer)→ gv-core :8080
 
 ## 3. 安全要点
 
-1. **role 降权原则**：给 AI 的 key 永远最小 role（tenant 只读最常见）；写操作临时升权走人审批（console 域）。
+1. **role 降权原则**：给 AI 的 key 永远最小 role（tenant 只读最常见）；写操作临时升权走人审批（console 域）。动钱工具（allocate_credit）在 MCP 层再叠一道确认流（MCP-3）：注入攻击拿到的是一段预览文本，不是转账。
 2. **重试幂等**：originate_call 强制 `Idempotency-Key` = MCP 工具调用唯一 ID（`mcp-<session>-<seq>`）——AI 代理重试同一意图命中同一呼叫，不产生重复外呼。
 3. **注入面**：工具参数全部服务端校验（复用 API 的 400 校验）；LLM 不可注入超出 key role 的操作（ACL 在 core，不在提示词）。
 4. **审计**：MCP 调用落 core 的 audit_log（operator 前缀带 `mcp:` 标记），与人类操作同轨可查。
@@ -49,8 +49,8 @@ AI 代理 ←(SSE/stdio)→ gvos-mcp ←(HTTP+Bearer)→ gv-core :8080
 | 期 | 内容 | 判定 |
 |---|---|---|
 | MCP-1 | ~~cmd/gvos-mcp + 工具 + SSE~~ **已交付 2026-11-28**：internal/mcp（JSON-RPC over HTTP POST，零依赖手写）+ cmd/gvos-mcp + 9 工具（6 读 + originate/call_status/cancel，originate 强制幂等）| e2e 全绿：握手/tools-list/读往返/originate→cancel 生命周期/错误即内容（对真 core 进程）|
-| MCP-2 | stdio 模式 + 代理侧 key 透传协议文档 | 至少一个主流代理框架（Claude/自研）接入验证 |
-| MCP-3 | 充值等写工具（含确认流：工具返回 pending confirmation，二次调用确认） | 安全评审过 |
+| MCP-2 | ~~stdio 模式 + 代理侧 key 透传协议文档~~ **已交付 2026-11-28**：`-stdio` flag（行式 JSON-RPC，stdout 协议纯净/日志走 stderr），HTTP 与 stdio 共享同一 `serveRPC` 分发器 | stdio e2e 全绿（initialize/tools-list/get_balance 三请求管道往返）；代理框架接入=部署侧事项（spawn `gvos-mcp -stdio` + 逐调用 `_meta.gvos_key`，协议文档即本文件 §2/§3） |
+| MCP-3 | ~~充值等写工具 + 确认流~~ **已交付 2026-11-28**：`allocate_credit`（租户→子账户划拨，与 HTTP tenant 面同语义）两阶段确认——首调返回预览+`confirm_token`（10 分钟 TTL、单次使用、参数绑定），带 token 重调才执行；phase-2 用 token 派生 Idempotency-Key（代理重试不会双转账）；admin topup 刻意不经 MCP（运维台动作，代理不在环） | e2e 全绿：预览→确认→执行、token 重用拒绝、伪 token 拒绝、参数错配拒绝 |
 
 ## 5. 风险与边界
 

@@ -12,10 +12,13 @@
 package mcp
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 )
 
@@ -88,54 +91,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, nil, nil, &rpcError{Code: -32700, Message: "parse error"})
 		return
 	}
-	switch req.Method {
-	case "initialize":
-		writeRPC(w, req.ID, map[string]any{
-			"protocolVersion": "2025-06-18",
-			"serverInfo":      map[string]any{"name": "gvos-mcp", "version": "1.0.0"},
-			"capabilities":    map[string]any{"tools": map[string]any{}},
-		}, nil)
-	case "tools/list":
-		tools := make([]map[string]any, 0, len(s.tools))
-		for _, t := range s.tools {
-			tools = append(tools, map[string]any{
-				"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema,
-			})
-		}
-		writeRPC(w, req.ID, map[string]any{"tools": tools}, nil)
-	case "tools/call":
-		var p struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-			// _meta.gvos_key carries the Bearer key (agent hosts pass
-			// credentials per call; the MCP envelope has no auth field).
-			Meta struct {
-				GvosKey string `json:"gvos_key"`
-			} `json:"_meta"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "bad params"})
-			return
-		}
-		t, ok := s.tools[p.Name]
-		if !ok {
-			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "unknown tool " + p.Name})
-			return
-		}
-		content, err := t.Call(p.Meta.GvosKey, p.Arguments)
-		if err != nil {
-			// Tool errors are CONTENT (isError), not protocol errors —
-			// the agent sees and can recover.
-			writeRPC(w, req.ID, map[string]any{
-				"content": []map[string]any{{"type": "text", "text": err.Error()}},
-				"isError": true,
-			}, nil)
-			return
-		}
-		writeRPC(w, req.ID, map[string]any{"content": content}, nil)
-	default:
-		writeRPC(w, req.ID, nil, &rpcError{Code: -32601, Message: "method not found"})
-	}
+	s.serveRPC(req, func(r rpcResponse) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(r)
+	})
 }
 
 func writeRPC(w http.ResponseWriter, id json.RawMessage, result any, rerr *rpcError) {
@@ -188,4 +147,81 @@ func (s *Server) coreDo(key, method, path string, body any) ([]map[string]any, e
 		}
 	}
 	return []map[string]any{TextContent(string(raw))}, nil
+}
+
+// ServeStdio runs the same JSON-RPC dispatcher over newline-delimited
+// stdin/stdout — the classic local-agent transport (a host process
+// spawns gvos-mcp and pipes JSON-RPC lines). One line = one request;
+// one line = one response; EOF ends the loop. Errors are logged to
+// stderr (stdout stays protocol-clean).
+func (s *Server) ServeStdio(in io.Reader, out io.Writer) {
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	enc := json.NewEncoder(out)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var req jsonRPC
+		if err := json.Unmarshal(line, &req); err != nil {
+			_ = enc.Encode(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+			continue
+		}
+		s.serveRPC(req, func(r rpcResponse) {
+			_ = enc.Encode(r)
+		})
+	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "mcp stdio: %v\n", err)
+	}
+}
+
+// serveRPC dispatches one parsed request and hands the response to
+// the transport writer (HTTP writes directly; stdio encodes a line).
+func (s *Server) serveRPC(req jsonRPC, write func(rpcResponse)) {
+	switch req.Method {
+	case "initialize":
+		write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
+			"protocolVersion": "2025-06-18",
+			"serverInfo":      map[string]any{"name": "gvos-mcp", "version": "1.0.0"},
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+		}})
+	case "tools/list":
+		tools := make([]map[string]any, 0, len(s.tools))
+		for _, t := range s.tools {
+			tools = append(tools, map[string]any{
+				"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema,
+			})
+		}
+		write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": tools}})
+	case "tools/call":
+		var p struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+			Meta      struct {
+				GvosKey string `json:"gvos_key"`
+			} `json:"_meta"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "bad params"}})
+			return
+		}
+		t, ok := s.tools[p.Name]
+		if !ok {
+			write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool " + p.Name}})
+			return
+		}
+		content, err := t.Call(p.Meta.GvosKey, p.Arguments)
+		if err != nil {
+			write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
+				"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				"isError": true,
+			}})
+			return
+		}
+		write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"content": content}})
+	default:
+		write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found"}})
+	}
 }

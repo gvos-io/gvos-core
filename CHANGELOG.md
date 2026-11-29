@@ -4,6 +4,11 @@ All notable changes to gvos-core follow this file. Format: Keep a Changelog; ver
 
 ## [Unreleased]
 
+### Added — MCP-2/3 (2026-11-28)
+- **stdio transport**: `-stdio` flag on gvos-mcp — line-delimited JSON-RPC over stdin/stdout (the local-agent spawn model; stdout stays protocol-clean, logs on stderr). HTTP and stdio share one serveRPC dispatcher (no behavior drift between transports). E2e: three-request pipeline (initialize/tools-list/get_balance) over a piped stdin.
+- **Money tool behind a confirmation flow (design §4, the deferred risk)**: `allocate_credit` (tenant-to-child transfer, same semantics as the HTTP tenant face). Two-phase: the first call answers with a preview + `confirm_token` (10-minute TTL, single-use, bound to the exact account/delta); only a repeat call carrying the token executes — and phase 2 derives its Idempotency-Key from the token, so an agent retrying the confirmation cannot double-transfer. Prompt-injection gets a preview string, not a transfer. Admin topup stays HTTP-only (an ops-console action with no agent in the loop). E2e: preview→confirm→execute, token-reuse rejected, bogus-token rejected, mismatched-replay rejected.
+- Key-passthrough protocol documented in the design doc (§2/§3): the agent host passes the gvos Bearer key per tool call in `_meta.gvos_key`; the MCP process holds no credentials.
+
 ### Added — DTLS-SRTP (U5, 2026-11-28)
 - GVOS_SRTP_DTLS compose switch: kamailio renders DTLS=passive in all three rtpengine offer sites when set (default stays the historical SDES flags — both modes verified live on the same stack, dual-mode handshake both ways). The entry-point substitution caught a classic en route: a | separator typo in the sed block (unterminated expression, restart-loop) — found by container-level bisect.
 - test/srtp/run-pjsua-dtls.sh: e2e with a hard evidence chain — pjsua --srtp-keying=1 fingerprint offer, real playback audio (PCM16 tone.wav; pjsua rejects 8-bit WAV), tcpdump in rtpengine's network namespace (bridge unicast is invisible to side containers), dominant-packet-size assertion (SRTP PCMU+tag = 230B; plaintext = 182B; DTLS records vary). Both SDES and DTLS keyings PASS on the default and the DTLS-enabled stack.
