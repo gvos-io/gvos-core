@@ -195,6 +195,38 @@
           "expr": "increase(gvos_calls_ended_total[1h])"
         }
       ]
+    },
+    {
+      "id": 12,
+      "title": "AI media streams",
+      "type": "stat",
+      "gridPos": {
+        "x": 8,
+        "y": 17,
+        "w": 8,
+        "h": 5
+      },
+      "targets": [
+        {
+          "expr": "gvos_media_streams"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Media RTT over budget",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 17,
+        "w": 8,
+        "h": 5
+      },
+      "targets": [
+        {
+          "expr": "increase(gvos_media_rtt_over_budget_total[5m])"
+        }
+      ]
     }
   ]
 }

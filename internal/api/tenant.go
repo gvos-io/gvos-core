@@ -207,8 +207,10 @@ func (s *Server) handleTenantCDRs(w http.ResponseWriter, r *http.Request) {
 	}
 	// An account_id outside the tenant set is an escape attempt, not
 	// an empty result.
+	// Out-of-scope account ids are hidden (404), same as a foreign
+	// webhook: a 403 would confirm the account exists on the platform.
 	if f.AccountID != "" && !set[f.AccountID] {
-		httpErrorC(w, 403, "FORBIDDEN", "account outside your scope")
+		httpErrorC(w, 404, "NOT_FOUND", "no such account")
 		return
 	}
 
@@ -510,4 +512,60 @@ func (s *Server) handleTenantWebhookDelete(w http.ResponseWriter, r *http.Reques
 	s.refreshWebhookDispatcher()
 	s.audit(r, "delete", "tenant_webhook", wid, nil, nil)
 	writeJSON(w, 200, map[string]any{"deleted": wid})
+}
+
+// PATCH /v1/tenant/webhooks/{id}: same field set as the admin PATCH
+// (url / events / active). The secret is immutable — rotating it is
+// delete + create, so a customer's verifier is never silently broken.
+// Ownership is in the WHERE / memory match; a foreign id is 404.
+func (s *Server) handleTenantWebhookPatch(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	wid := r.PathValue("id")
+	var req struct {
+		URL    *string  `json:"url"`
+		Events []string `json:"events"`
+		Active *bool    `json:"active"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		httpErrorC(w, 400, "BAD_REQUEST", "body required")
+		return
+	}
+	if req.URL != nil {
+		if err := webhook.ValidateSubscription(*req.URL); err != nil {
+			httpErrorC(w, 400, "BAD_REQUEST", "webhook url rejected: "+err.Error())
+			return
+		}
+	}
+	if req.Events != nil {
+		if len(req.Events) == 0 {
+			httpErrorC(w, 400, "BAD_REQUEST", "events[] must be non-empty")
+			return
+		}
+		for _, e := range req.Events {
+			if !webhook.ContractSubjects()[e] {
+				httpErrorC(w, 400, "BAD_REQUEST", "unknown contract event "+e)
+				return
+			}
+		}
+	}
+	if s.whStore != nil {
+		n, err := s.whStore.UpdateWebhookTenant(r.Context(), wid, id.TenantID, req.URL, req.Events, req.Active)
+		if err != nil {
+			httpError(w, 500, err.Error())
+			return
+		}
+		if n == 0 {
+			httpErrorC(w, 404, "NOT_FOUND", "no such webhook")
+			return
+		}
+	} else if !s.memPatchWebhookSubTenant(wid, id.TenantID, req.URL, req.Events, req.Active) {
+		httpErrorC(w, 404, "NOT_FOUND", "no such webhook")
+		return
+	}
+	s.refreshWebhookDispatcher()
+	s.audit(r, "update", "tenant_webhook", wid, nil, req)
+	writeJSON(w, 200, map[string]any{"updated": wid})
 }

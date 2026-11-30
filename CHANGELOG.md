@@ -4,6 +4,16 @@ All notable changes to gvos-core follow this file. Format: Keep a Changelog; ver
 
 ## [Unreleased]
 
+### Fixed — audit closeout + scale follow-through (2026-11-30)
+- **CDR dest index** (`migrations/019_cdr_dest_index.sql`): the 62.8M-row bench's dest filter was a parallel seq scan (125s). 62.8M rows is the accepted dataset; the report no longer asks for a 100M reload.
+- **Recording reads are tenant-scoped** (P1-3): admin/operator still see every call; a tenant/agent key sees a call only when it sits in their account tree, and a miss is 404. Delete stays admin-only. Recording and `/v1/calls` join the caller rate limit.
+- **Tenant webhook PATCH** (P1-4): `PATCH /v1/tenant/webhooks/{id}` updates url/events/active. The secret stays immutable. A foreign id is 404.
+- **Existence hiding** (P1-5): a tenant CDR filter on someone else's account, and a tenant media subscribe to someone else's call, answer 404.
+- **Retired body verbs** (P1-6): `remove` / `remove_id` on blocklist, ipallow and gateways answer 400 and point at DELETE.
+- **Blocklist list** (P1-7): the integer count key is `total`. `rules` is no longer an integer on that face.
+- **Media SLO**: `gvos_media_streams` gauge, `gvos_media_rtt_over_budget_total` counter, Grafana panels, alert `GvosMediaRTTOverBudget`. Kamailio rejects an rtpengine offer failure with 503 (request route) or drops the branch (branch route) instead of forwarding a call with no media.
+- Operations manual: PostgreSQL memory baseline and the large-database warmup curls.
+
 ### Fixed — API audit + HTTP bench (2026-11-29): seven real bugs
 - **Limiter off-switch never worked** (bench #1): envInt's `v != 0` guard swallowed GVOS_RATE_BURST=0 back to the default — disable was impossible. Unset/invalid now falls back; zero passes through.
 - **Legacy admin token revival on full revocation** (audit P0-1): requireAdmin's fallback keyed on Count()==0 — the compromise-response playbook (revoke all keys) re-armed the constant backdoor on the live process. keysEverLoaded sentinel: after ANY key has existed, empty set = 503 fail-closed. Regression-tested.

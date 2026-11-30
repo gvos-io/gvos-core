@@ -40,19 +40,27 @@
 ## 4. 状态判定（你要的"系统在上亿数据下的状态"）
 
 - **服务面**：stats/账户列表/租户面在 62.8M 行 + 4.4 万账户下**毫秒级不受影响**（内存缓存路径设计有效）
-- **查询面**：热查询 2~8s（keyset/账户/时间窗）；dest 查询是**唯一硬伤**（无索引）
-- **容量**：磁盘 67GB 余量 → 亿级全程（62.8M/37GB）OK；到真 1 亿（~60GB）需更大盘或更快盘
+- **查询面**：热查询 2~8s（keyset/账户/时间窗）。被叫精确查询当时 125 秒（无索引）；`idx_cdr_dest` 已写入迁移，热延迟待引擎恢复后补测（见 §5）
+- **容量**：6,280 万行 / 37GB 定为本次数据规模，不再灌到 1 亿。磁盘余量够覆盖这个量级
 - **灌入吞吐**：生成侧 9.1k 行/s（单线程 CSV 格式化瓶颈）；merge 侧调优后 ~18k 行/s
 
 ## 5. 建议（按优先级）
 
-1. `CREATE INDEX idx_cdr_dest ON cdr (dest)` — dest 查询从 125s → 亚秒
-2. 生产 PG 基线：shared_buffers=25%RAM、effective_cache_size=50%RAM、maintenance_work_mem≥512MB
-3. 运维手册补"大库重启预热"条目
-4. 后续亿级复测在 Linux 服务器（本 Windows 盘 IO 是主要噪声）
+1. `idx_cdr_dest`（`migrations/019_cdr_dest_index.sql`，`(dest, start_time DESC)`）— 被叫精确查询从 125 秒的全分区扫描改为索引探测。迁移已入库。2026-11-30 在 capbench 的 39GB 库（`reltuples` 约 6,279 万）上开始执行这条索引，建到约 540 万行时 Docker Desktop API 返回 500，客户端断开，热延迟没能记下来。引擎恢复后在 `capbench-postgres-1` 里补跑（已存在则秒回）：
+
+```sql
+SET maintenance_work_mem = '512MB';
+CREATE INDEX IF NOT EXISTS idx_cdr_dest ON cdr (dest, start_time DESC);
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT call_id FROM cdr WHERE dest = '13920038860'
+ORDER BY start_time DESC, call_id DESC LIMIT 50;
+```
+2. 生产 PG 基线与大库预热 — 已写入运维手册 §0
+3. 延迟数字的噪声主要来自 Windows 盘 IO。若以后要复测，仍用这 6,280 万行，不另建 1 亿行库
 
 ## 6. 变更记录
 
 | 日期 | 变更 |
 |---|---|
 | 2026-11-30 | 初稿：62.8M 行实测（用户指令"数据够了"终止于 62.8M；staging 5M 已丢弃） |
+| 2026-11-30 | 62.8M 确认为终态规模，不再灌到 1 亿。dest 索引落 migrations/019；PG 基线与预热写入运维手册 |

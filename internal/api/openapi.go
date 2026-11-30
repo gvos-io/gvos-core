@@ -123,11 +123,12 @@ var openAPIEndpoints = []oasEndpoint{
 	{"POST", "/v1/tenant/webhooks", "Register the tenant's webhook (https+public, contract events)", "tenant", true, nil},
 	{"GET", "/v1/tenant/webhooks", "List the tenant's webhooks", "tenant", false, nil},
 	{"DELETE", "/v1/tenant/webhooks/{id}", "Delete the tenant's own webhook", "tenant", false, nil},
+	{"PATCH", "/v1/tenant/webhooks/{id}", "Update the tenant's own webhook url/events/active (secret is immutable)", "tenant", true, nil},
 	{"GET", "/v1/tenant/cdr-stream", "WebSocket: live CDR contract envelopes for the tenant", "tenant", false, nil},
 	{"GET", "/v1/recording/{call_id}", "List recording tracks of a call", "recording", false, nil},
 	{"GET", "/v1/recording/{call_id}/{track}", "Stream a recording track", "recording", false, nil},
 	{"DELETE", "/v1/recording/{call_id}/{track}", "Delete one track (row + storage object; retention via GVOS_RECORDING_TTL_DAYS)", "recording", false, nil},
-	{"GET", "/v1/admin/media/stats", "Media stream stats: global count or one call's RTT/budget health", "recording", false, []oasParam{{"call_id", "per-call stream health"}}},
+	{"GET", "/v1/admin/media/stats", "Media stream stats: global count or one call's RTT/budget health", "media", false, []oasParam{{"call_id", "per-call stream health"}}},
 	{"GET", "/healthz", "Liveness probe", "ops", false, nil},
 }
 

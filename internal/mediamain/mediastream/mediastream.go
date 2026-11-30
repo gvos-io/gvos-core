@@ -13,6 +13,13 @@ package mediastream
 import (
 	"sync"
 	"time"
+
+	"github.com/gvos-io/gvos-core/internal/shared/metrics"
+)
+
+var (
+	mediaStreams = metrics.Default.Gauge("gvos_media_streams", "live AI media streams")
+	mediaRTTOver = metrics.Default.Counter("gvos_media_rtt_over_budget_total", "AI media echoes whose RTT exceeded the per-stream budget")
 )
 
 // Chunk is one audio frame in flight. Format is negotiated at
@@ -111,6 +118,7 @@ func (m *Manager) Open(callID string) *Stream {
 	}
 	s := &Stream{id: callID, budget: 500 * time.Millisecond}
 	m.streams[callID] = s
+	mediaStreams.Set(float64(len(m.streams)))
 	return s
 }
 
@@ -127,6 +135,7 @@ func (m *Manager) Close(callID string) (StreamStats, bool) {
 	s, ok := m.streams[callID]
 	if ok {
 		delete(m.streams, callID)
+		mediaStreams.Set(float64(len(m.streams)))
 	}
 	m.mu.Unlock()
 	if !ok {
@@ -231,7 +240,11 @@ func (s *Stream) Echo() (rtt time.Duration, withinBudget bool) {
 	if rtt > s.maxRTT {
 		s.maxRTT = rtt
 	}
-	return rtt, rtt <= s.budget
+	within := rtt <= s.budget
+	if !within {
+		mediaRTTOver.Inc(1)
+	}
+	return rtt, within
 }
 
 // Stats returns the current snapshot.

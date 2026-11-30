@@ -27,6 +27,10 @@ func (s *Server) handleGatewaySet(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 400, err.Error())
 		return
 	}
+	if req.RemoveID != "" {
+		httpErrorC(w, 400, "BAD_REQUEST", "remove_id is retired on PUT; DELETE /v1/admin/gateways/{id}")
+		return
+	}
 
 	// Full-set operations are read-modify-write; two concurrent
 	// writers used to lose updates (PUT vs DELETE races).
@@ -34,36 +38,6 @@ func (s *Server) handleGatewaySet(w http.ResponseWriter, r *http.Request) {
 	defer s.gwMu.Unlock()
 
 	current := s.gws.Gateways()
-
-	if req.RemoveID != "" {
-		kept := make([]gateway.Gateway, 0, len(current))
-		removed := false
-		for _, g := range current {
-			if g.ID == req.RemoveID {
-				removed = true
-				continue
-			}
-			kept = append(kept, g)
-		}
-		if !removed {
-			httpError(w, 404, "gateway not found: "+req.RemoveID)
-			return
-		}
-		if s.pg != nil {
-			if err := s.pg.PutSetting(r.Context(), "gateways", kept); err != nil {
-				httpError(w, 500, err.Error())
-				return
-			}
-		}
-		if _, err := s.gws.Reload(kept); err != nil {
-			httpError(w, 500, err.Error())
-			return
-		}
-		s.audit(r, "remove", "gateway", req.RemoveID, current, kept)
-		s.emit(events.SubjectCfgReload, map[string]any{"entity": "gateway", "gateways": s.lcrGateways()})
-		writeJSON(w, 200, map[string]any{"removed": req.RemoveID, "gateways": len(kept)})
-		return
-	}
 
 	// Full-set replace: validate every entry before touching state.
 	for _, g := range req.Gateways {

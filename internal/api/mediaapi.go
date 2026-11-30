@@ -45,14 +45,10 @@ func (s *Server) mediaAuthorized(w http.ResponseWriter, r *http.Request, callID 
 				return true
 			case acl.RoleTenant, acl.RoleAgent:
 				accID, live := s.calls.AccountOf(callID)
-				if !live {
-					httpErrorC(w, 403, "FORBIDDEN", "call unknown or already ended")
-					return false
-				}
-				if !s.tenantAccountsCached(k.TenantID)[accID] {
-					// Bare 404 semantics: never confirm another
-					// tenant's call exists.
-					httpErrorC(w, 403, "FORBIDDEN", "call outside your scope")
+				if !live || !s.tenantAccountsCached(k.TenantID)[accID] {
+					// 404 either way: never confirm another tenant's
+					// call, and never distinguish "ended" from "not yours".
+					httpErrorC(w, 404, "NOT_FOUND", "no such call")
 					return false
 				}
 				return true

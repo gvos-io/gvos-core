@@ -84,12 +84,12 @@ func TestMediaStreamTenantScope(t *testing.T) {
 		t.Fatalf("in-scope tenant = %d, want 400 (past auth)", code)
 	}
 	// A foreign tenant: denied without revealing the call.
-	if code := doWS(foreignKey, "scope-1"); code != 403 {
-		t.Fatalf("out-of-scope tenant = %d, want 403", code)
+	if code := doWS(foreignKey, "scope-1"); code != 404 {
+		t.Fatalf("out-of-scope tenant = %d, want 404", code)
 	}
 	// Unknown call: denied.
-	if code := doWS(agent1Key, "call-none"); code != 403 {
-		t.Fatalf("unknown call = %d, want 403", code)
+	if code := doWS(agent1Key, "call-none"); code != 404 {
+		t.Fatalf("unknown call = %d, want 404", code)
 	}
 }
 

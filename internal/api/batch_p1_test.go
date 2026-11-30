@@ -159,6 +159,16 @@ func TestTenantWebhookDeleteScoped(t *testing.T) {
 	}
 	_ = json.Unmarshal(rec2.Body.Bytes(), &mine)
 
+	// PATCH keeps the secret and refuses a foreign id.
+	if rec := tenantDo("PATCH", "/v1/tenant/webhooks/"+mine.ID, map[string]any{
+		"url": "https://1.1.1.1/tenant-a", "active": false,
+	}); rec.Code != 200 {
+		t.Fatalf("tenant patch own = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := tenantDo("PATCH", "/v1/tenant/webhooks/"+ops.ID, map[string]any{"active": false}); rec.Code != 404 {
+		t.Fatalf("tenant patch operator webhook = %d, want 404", rec.Code)
+	}
+
 	if rec := tenantDo("DELETE", "/v1/tenant/webhooks/"+mine.ID, nil); rec.Code != 200 {
 		t.Fatalf("tenant delete own = %d", rec.Code)
 	}

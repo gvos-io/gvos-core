@@ -179,6 +179,9 @@ func (f *fakeWebhookStore) DeleteWebhook(context.Context, string) (int, error) {
 func (f *fakeWebhookStore) UpdateWebhook(context.Context, string, *string, []string, *bool) (int, error) {
 	return 0, nil
 }
+func (f *fakeWebhookStore) UpdateWebhookTenant(context.Context, string, string, *string, []string, *bool) (int, error) {
+	return 0, nil
+}
 func (f *fakeWebhookStore) DeleteWebhookTenant(context.Context, string, string) (int, error) {
 	return 0, nil
 }

@@ -243,10 +243,10 @@ func TestMediaStreamAuthIsFailClosed(t *testing.T) {
 			t.Errorf("%s: code = %d, want 401", tc.name, code)
 		}
 	}
-	// Tenant keys are now scope-authorized instead of locked out: an
-	// unknown call answers 403 (denied without leaking existence).
-	if code := hit(map[string]string{"Authorization": "Bearer " + tenantKey}); code != 403 {
-		t.Errorf("tenant API key: code = %d, want 403 (scope denial on unknown call)", code)
+	// Tenant keys are scope-authorized: an unknown call is 404, the
+	// same answer as a foreign call, so existence stays hidden.
+	if code := hit(map[string]string{"Authorization": "Bearer " + tenantKey}); code != 404 {
+		t.Errorf("tenant API key: code = %d, want 404 (unknown call hidden)", code)
 	}
 	if code := hit(map[string]string{"Authorization": "Bearer " + adminKey}); code != 400 {
 		t.Errorf("admin API key: code = %d, want 400 (past the gate, no upgrade)", code)

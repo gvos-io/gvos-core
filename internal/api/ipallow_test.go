@@ -108,16 +108,33 @@ func TestIPAllowAdminAPI(t *testing.T) {
 		t.Errorf("ip_allowlist broadcasts = %d, want 1", broadcasts)
 	}
 
-	// remove_id removes exactly one rule.
-	if code, m := post("/v1/admin/ipallow/rules", map[string]any{"remove_id": "quarantine"}, true); code != 200 {
-		t.Fatalf("remove: %d %v", code, m)
+	// Legacy remove_id is retired; DELETE is the removal path.
+	if code, m := post("/v1/admin/ipallow/rules", map[string]any{"remove_id": "quarantine"}, true); code != 400 {
+		t.Fatalf("legacy remove_id: %d %v, want 400", code, m)
+	}
+	delReq, _ := http.NewRequest("DELETE", srv.URL+"/v1/admin/ipallow/rules/quarantine", nil)
+	delReq.Header.Set("Authorization", "Bearer "+adminToken)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != 200 {
+		t.Fatalf("DELETE remove: %d, want 200", delResp.StatusCode)
 	}
 	if got := s.ipallow.Count(); got != 1 {
 		t.Errorf("count after remove = %d, want 1", got)
 	}
-	// Unknown remove_id -> 404.
-	if code, _ := post("/v1/admin/ipallow/rules", map[string]any{"remove_id": "nope"}, true); code != 404 {
-		t.Errorf("unknown remove: %d, want 404", code)
+	// Unknown id -> 404.
+	unk, _ := http.NewRequest("DELETE", srv.URL+"/v1/admin/ipallow/rules/nope", nil)
+	unk.Header.Set("Authorization", "Bearer "+adminToken)
+	unkResp, err := http.DefaultClient.Do(unk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unkResp.Body.Close()
+	if unkResp.StatusCode != 404 {
+		t.Errorf("unknown remove: %d, want 404", unkResp.StatusCode)
 	}
 }
 
@@ -259,9 +276,9 @@ func TestIPAllowEmptyGuard(t *testing.T) {
 		t.Fatalf("state after rejected replace: %d rules, want 1", got)
 	}
 
-	// 2. remove_id that would empty the set -> 409.
-	if code, m := post(`{"remove_id":"last"}`); code != 409 {
-		t.Fatalf("remove-last unconfirmed: %d %v, want 409", code, m)
+	// 2. Legacy remove_id is rejected and does not empty the set.
+	if code, m := post(`{"remove_id":"last"}`); code != 400 {
+		t.Fatalf("legacy remove_id: %d %v, want 400", code, m)
 	}
 	if got := s.ipallow.Count(); got != 1 {
 		t.Fatalf("state after rejected remove: %d rules, want 1", got)
@@ -312,11 +329,11 @@ func TestIPAllowEmptyGuard(t *testing.T) {
 	if code, m := post(`{"rules":[{"id":"a","cidr":"10.0.0.0/8","action":"allow"}]}`); code != 200 {
 		t.Fatalf("non-empty replace: %d %v, want 200", code, m)
 	}
-	if code, m := post(`{"remove_id":"a"}`); code != 409 {
-		t.Fatalf("remove-last again unconfirmed: %d %v, want 409", code, m)
+	if code, m := post(`{"remove_id":"a","confirm_empty":true}`); code != 400 {
+		t.Fatalf("legacy remove_id even with confirm_empty: %d %v, want 400", code, m)
 	}
-	if code, m := post(`{"remove_id":"a","confirm_empty":true}`); code != 200 {
-		t.Fatalf("confirmed remove-last: %d %v, want 200", code, m)
+	if code, m := post(`{"rules":[],"confirm_empty":true}`); code != 200 {
+		t.Fatalf("confirmed empty replace: %d %v, want 200", code, m)
 	}
 	if got := s.ipallow.Count(); got != 0 {
 		t.Fatalf("final count = %d, want 0", got)

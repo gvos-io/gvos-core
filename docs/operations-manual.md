@@ -19,6 +19,28 @@
   无需手工 cron（`migrations/006` 保留为参考）
 - **Redis 持久化**：compose 形态已开 AOF everysec；自管 Redis 请保持 AOF 开启
   （余额权威无持久化 = 重启后按小时快照回滚）
+- **PostgreSQL 内存基线**（话单达到千万行以上时默认 128MB `shared_buffers`
+  会把合并和首页查询打到磁盘上。2026-11-30 在 6,280 万行 / 37GB 上实测：
+  128MB 时每批合并约 45 分钟，调到 2GB 后约 4.5 分钟）：
+  - `shared_buffers` = 物理内存的 25%（本机压测盘 7.6GB 时用 2GB）
+  - `effective_cache_size` = 物理内存的 50%
+  - `maintenance_work_mem` ≥ 512MB（建索引、`VACUUM`、批量合并）
+  - `effective_io_concurrency` 按盘类型调（SSD 200 起）
+- **大库重启后预热**：冷缓存时 keyset 首页会扫空分区，6,280 万行上实测约 45 秒。
+  重启 PostgreSQL 或 gv-core 之后、把流量切回来之前，用管理面 key 把首页和
+  近 7 天各打两遍，确认热查询回到数秒内再放量：
+
+```bash
+# 替换 $KEY。两次都要打：第一次装缓存，第二次才是热延迟。
+for i in 1 2; do
+  curl -s -o /dev/null -w "cdr page1 try $i %{time_total}s\n" \
+    -H "Authorization: Bearer $KEY" \
+    "http://127.0.0.1:28080/v1/admin/cdrs?limit=50"
+  curl -s -o /dev/null -w "cdr 7d try $i %{time_total}s\n" \
+    -H "Authorization: Bearer $KEY" \
+    "http://127.0.0.1:28080/v1/admin/cdrs?limit=50&from=2026-11-23"
+done
+```
 
 ## 1. 日常运维
 

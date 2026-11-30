@@ -90,11 +90,14 @@ func (rl *rateLimiter) sweep(now time.Time) {
 	rl.lastSweep = now
 }
 
-// rateLimitedPath reports whether the path belongs to an operator
-// plane (admin/tenant). Only those are token-bucketed; signaling,
-// internal, media, recording and health paths pass through untouched.
+// rateLimitedPath reports whether the path belongs to a caller-facing
+// plane. Signaling, internal snapshots, the media websocket and health
+// stay unlimited (edge and the audio loop must not 429 mid-call).
+// Recording reads and customer origination (/v1/calls) are caller
+// traffic and take the same bucket as admin/tenant.
 func rateLimitedPath(p string) bool {
-	return strings.HasPrefix(p, "/v1/admin/") || strings.HasPrefix(p, "/v1/tenant/")
+	return strings.HasPrefix(p, "/v1/admin/") || strings.HasPrefix(p, "/v1/tenant/") ||
+		strings.HasPrefix(p, "/v1/recording/") || p == "/v1/calls" || strings.HasPrefix(p, "/v1/calls/")
 }
 
 // withRateLimit wraps the whole mux but enforces only on the

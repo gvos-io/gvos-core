@@ -79,8 +79,18 @@ func TestGatewayAdminAPI(t *testing.T) {
 		t.Fatalf("invalid replace must not apply, count=%d", s.gws.Count())
 	}
 
-	// Single removal.
+	// Legacy body verb is retired.
 	resp = do("PUT", "/v1/admin/gateways", `{"remove_id":"g2"}`)
+	if resp.StatusCode != 400 {
+		t.Fatalf("legacy remove_id status = %d (want 400)", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if s.gws.Count() != 2 {
+		t.Fatalf("legacy remove_id must not apply, count=%d", s.gws.Count())
+	}
+
+	// Single removal goes through DELETE.
+	resp = do("DELETE", "/v1/admin/gateways/g2", "")
 	if resp.StatusCode != 200 {
 		t.Fatalf("remove status = %d", resp.StatusCode)
 	}
@@ -90,7 +100,7 @@ func TestGatewayAdminAPI(t *testing.T) {
 	}
 
 	// Unknown removal: 404.
-	resp = do("PUT", "/v1/admin/gateways", `{"remove_id":"nope"}`)
+	resp = do("DELETE", "/v1/admin/gateways/nope", "")
 	if resp.StatusCode != 404 {
 		t.Fatalf("unknown remove status = %d (want 404)", resp.StatusCode)
 	}

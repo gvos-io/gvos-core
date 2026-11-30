@@ -888,6 +888,7 @@ func MuxFor(s *Server) http.Handler {
 	mux.HandleFunc("POST /v1/tenant/webhooks", s.withIdempotency(s.handleTenantWebhookCreate)) // P1-9
 	mux.HandleFunc("GET /v1/tenant/webhooks", s.handleTenantWebhookList)
 	mux.HandleFunc("DELETE /v1/tenant/webhooks/{id}", s.handleTenantWebhookDelete)
+	mux.HandleFunc("PATCH /v1/tenant/webhooks/{id}", s.handleTenantWebhookPatch)
 	mux.HandleFunc("GET /v1/tenant/cdr-stream", s.handleTenantCDRStream)
 
 	// Recording pipeline (R2/R3).

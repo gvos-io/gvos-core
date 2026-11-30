@@ -29,6 +29,13 @@ groups:
         for: 3m
         labels: {severity: critical}
         annotations: {summary: "NATS JetStream publish failures — event bus unhealthy"}
+  - name: gvos-media
+    rules:
+      - alert: GvosMediaRTTOverBudget
+        expr: sum(increase(gvos_media_rtt_over_budget_total[5m])) > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "AI media echoes exceeded the 500ms RTT budget"}
   - name: gvos-security
     rules:
       # Demo credentials in a live deployment (dev-internal-token on the

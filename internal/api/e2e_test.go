@@ -169,8 +169,7 @@ func TestBlocklistRejectsCall(t *testing.T) {
 	}
 
 	// Remove the rule; the range is callable again.
-	rb, _ := json.Marshal(map[string]any{"kind": "black", "scope": "dest", "pattern": "86139", "remove": true})
-	req2, _ := http.NewRequest("POST", srv.URL+"/v1/admin/blocklist-entries", bytes.NewReader(rb))
+	req2, _ := http.NewRequest("DELETE", srv.URL+"/v1/admin/blocklist-entries/dest:86139", nil)
 	req2.Header.Set("Authorization", "Bearer "+adminToken)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil || resp2.StatusCode != 200 {

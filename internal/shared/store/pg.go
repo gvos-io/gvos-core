@@ -851,6 +851,23 @@ func (p *PG) GetRecordings(ctx context.Context, callID string) ([]RecordingRow, 
 	return out, rows.Err()
 }
 
+// CallAccount resolves the billing account of a finished call from
+// the CDR authority (newest row when a call_id was reused). ok is
+// false when the call was never billed.
+func (p *PG) CallAccount(ctx context.Context, callID string) (string, bool, error) {
+	var id string
+	err := p.pool.QueryRow(ctx, `
+		SELECT account_id::text FROM cdr WHERE call_id = $1
+		ORDER BY start_time DESC LIMIT 1`, callID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("call account: %w", err)
+	}
+	return id, true, nil
+}
+
 // RecordingRow is one recordings-table row (play endpoint face).
 type RecordingRow struct {
 	Track     string
@@ -941,6 +958,45 @@ func (p *PG) UpdateWebhook(ctx context.Context, id string, url *string, events [
 	}
 	args = append(args, id)
 	tag, err := p.pool.Exec(ctx, `UPDATE webhook_subscriptions SET `+strings.Join(sets, ", ")+` WHERE id = `+fmt.Sprintf("$%d::uuid", len(args)), args...)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// UpdateWebhookTenant is UpdateWebhook restricted to rows the tenant
+// owns. Another tenant's subscription, or an operator-created one,
+// affects zero rows (the handler answers 404).
+func (p *PG) UpdateWebhookTenant(ctx context.Context, id, tenantID string, url *string, events []string, active *bool) (int, error) {
+	sets, args := []string{}, []any{}
+	bind := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if url != nil {
+		sets = append(sets, "url = "+bind(*url))
+	}
+	if events != nil {
+		sets = append(sets, "events = "+bind(events))
+	}
+	if active != nil {
+		sets = append(sets, "active = "+bind(*active))
+	}
+	if len(sets) == 0 {
+		var one int
+		err := p.pool.QueryRow(ctx, `SELECT 1 FROM webhook_subscriptions WHERE id = $1::uuid AND tenant_id::text = $2`, id, tenantID).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	args = append(args, id, tenantID)
+	n := len(args)
+	tag, err := p.pool.Exec(ctx, `UPDATE webhook_subscriptions SET `+strings.Join(sets, ", ")+
+		fmt.Sprintf(` WHERE id = $%d::uuid AND tenant_id::text = $%d`, n-1, n), args...)
 	if err != nil {
 		return 0, err
 	}

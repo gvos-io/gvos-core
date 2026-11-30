@@ -48,18 +48,7 @@ func (s *Server) handleBlocklist(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if req.Remove {
-			// Write-through (PG mode) before the memory remove: the
-			// DB row is what restarts and new replicas load back.
-			if s.pg != nil {
-				if _, err := s.pg.RemoveNumberList(r.Context(), "", req.Kind, req.Scope, req.Pattern); err != nil {
-					httpError(w, 500, err.Error())
-					return
-				}
-			}
-			n := s.blocklist.Remove("", req.Kind, req.Scope, req.Pattern)
-			s.audit(r, "remove", "blocklist", req.Pattern, map[string]any{"removed": n}, nil)
-			s.emitListOp("remove", blocklist.Entry{Kind: req.Kind, Scope: req.Scope, Pattern: req.Pattern, IsRegex: req.IsRegex})
-			writeJSON(w, 200, map[string]any{"removed": n})
+			httpErrorC(w, 400, "BAD_REQUEST", "remove is retired on POST; DELETE /v1/admin/blocklist-entries/{id}")
 			return
 		}
 		if s.pg != nil {
@@ -76,7 +65,9 @@ func (s *Server) handleBlocklist(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 201, map[string]any{"kind": req.Kind, "scope": req.Scope, "pattern": req.Pattern})
 	case http.MethodGet:
 		entries := s.blocklist.Snapshot()
-		writeJSON(w, 200, map[string]any{"rules": s.blocklist.Count(), "items": entries, "count": len(entries)})
+		// `total` is the entry count. `rules` used to be that integer,
+		// which collided with the array named `rules` on risk and ipallow.
+		writeJSON(w, 200, map[string]any{"total": s.blocklist.Count(), "items": entries, "count": len(entries)})
 	default:
 		httpError(w, 405, "POST or GET")
 	}
@@ -135,8 +126,9 @@ func (s *Server) handleRiskRules(w http.ResponseWriter, r *http.Request) {
 
 // POST /v1/admin/ipallow {"rules":[{"id","cidr","action","note"}]}
 // replaces the source-IP allowlist (full-set semantics, same as risk
-// rules); {"remove_id":"x"} removes one rule instead. GET lists the
-// current set. Empty set = default-deny (no SIP source is admitted) —
+// rules). Single-rule removal is DELETE /v1/admin/ipallow/rules/{id};
+// a body remove_id is rejected. GET lists the current set. Empty set
+// = default-deny (no SIP source is admitted) —
 // and emptying a non-empty set requires {"confirm_empty":true}: the
 // broadcast propagates in seconds, so an unconfirmed empty set is a
 // full-network SIP outage wearing a 200 response.
@@ -157,35 +149,7 @@ func (s *Server) handleIPAllow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if req.RemoveID != "" {
-			current := s.ipallow.Rules()
-			kept := current[:0:0]
-			removed := false
-			for _, ru := range current {
-				if ru.ID == req.RemoveID {
-					removed = true
-					continue
-				}
-				kept = append(kept, ru)
-			}
-			if !removed {
-				httpError(w, 404, "rule not found: "+req.RemoveID)
-				return
-			}
-			if len(kept) == 0 && !req.ConfirmEmpty {
-				httpErrorC(w, 409, "CONFIRM_REQUIRED", "removing the last rule empties the allowlist (default-deny: every SIP source gets 403); retry with confirm_empty:true")
-				return
-			}
-			before := current
-			if s.pg != nil {
-				if err := s.pg.PutSetting(r.Context(), "ip_allowlist", kept); err != nil {
-					httpError(w, 500, err.Error())
-					return
-				}
-			}
-			s.ipallow.Reload(kept)
-			s.audit(r, "remove", "ip_allowlist", req.RemoveID, before, kept)
-			s.emit(events.SubjectCfgReload, ipAllowPayload(kept))
-			writeJSON(w, 200, map[string]any{"removed": req.RemoveID, "rules": len(kept)})
+			httpErrorC(w, 400, "BAD_REQUEST", "remove_id is retired on POST; DELETE /v1/admin/ipallow/rules/{id}")
 			return
 		}
 		// Full-set replace: validate every rule before touching state.

@@ -15,15 +15,16 @@ import (
 	"time"
 
 	"github.com/gvos-io/gvos-core/internal/recpipe"
+	"github.com/gvos-io/gvos-core/internal/shared/acl"
 )
 
 // handleRecordingList serves GET /v1/recording/{call_id}: the track
 // list (play URLs per track; S3 backends also expose presigned_url).
 func (s *Server) handleRecordingList(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	callID := r.PathValue("call_id")
+	if !s.authorizeRecordingRead(w, r, callID) {
 		return
 	}
-	callID := r.PathValue("call_id")
 	if s.pg == nil {
 		httpErrorC(w, 503, "UNAVAILABLE", "recordings need postgres mode")
 		return
@@ -55,10 +56,10 @@ func (s *Server) handleRecordingList(w http.ResponseWriter, r *http.Request) {
 // handleRecordingPlay serves GET /v1/recording/{call_id}/{track}:
 // LocalFS streams MP3; S3 backends 302 to a presigned URL.
 func (s *Server) handleRecordingPlay(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	callID := r.PathValue("call_id")
+	if !s.authorizeRecordingRead(w, r, callID) {
 		return
 	}
-	callID := r.PathValue("call_id")
 	track := r.PathValue("track")
 	if s.pg == nil {
 		httpErrorC(w, 503, "UNAVAILABLE", "recordings need postgres mode")
@@ -129,6 +130,67 @@ func (s *Server) presignRecording(r *http.Request, locator string) string {
 		return ""
 	}
 	return u
+}
+
+// authorizeRecordingRead admits an admin/operator key (every call) or
+// a tenant/agent key whose account tree owns the call. A miss is 404
+// — the same existence-hiding rule as a foreign webhook — so a tenant
+// cannot probe another tenant's call ids. Delete stays admin-only.
+func (s *Server) authorizeRecordingRead(w http.ResponseWriter, r *http.Request, callID string) bool {
+	h := r.Header.Get("Authorization")
+	const bearer = "Bearer "
+	if !strings.HasPrefix(h, bearer) {
+		httpErrorC(w, 401, "UNAUTHORIZED", "recording requires an API key")
+		return false
+	}
+	presented := strings.TrimPrefix(h, bearer)
+	if strings.HasPrefix(presented, "gvos_") && s.acl != nil {
+		k, ok := s.acl.Lookup(presented)
+		if !ok {
+			httpErrorC(w, 401, "UNAUTHORIZED", "unknown or revoked API key")
+			return false
+		}
+		switch k.Role {
+		case acl.RoleAdmin, acl.RoleOperator:
+			ctx := context.WithValue(r.Context(), identityKey, identity{
+				TenantID: k.TenantID, Role: k.Role, Prefix: k.Prefix,
+			})
+			*r = *r.Clone(ctx)
+			return true
+		case acl.RoleTenant, acl.RoleAgent:
+			in, err := s.recordingCallInScope(r, k.TenantID, callID)
+			if err != nil {
+				httpError(w, 500, err.Error())
+				return false
+			}
+			if !in {
+				httpErrorC(w, 404, "NOT_FOUND", "no recording for this call")
+				return false
+			}
+			return true
+		default:
+			httpErrorC(w, 403, "FORBIDDEN", "key role cannot read recordings")
+			return false
+		}
+	}
+	return s.requireAdmin(w, r)
+}
+
+// recordingCallInScope is true when the live call or its CDR row
+// belongs to the tenant's account tree. Unknown calls are out of scope
+// (the caller turns that into 404).
+func (s *Server) recordingCallInScope(r *http.Request, tenantID, callID string) (bool, error) {
+	if acc, ok := s.calls.AccountOf(callID); ok {
+		return s.tenantAccountsCached(tenantID)[acc], nil
+	}
+	if s.pg == nil {
+		return false, nil
+	}
+	acc, ok, err := s.pg.CallAccount(r.Context(), callID)
+	if err != nil || !ok {
+		return false, err
+	}
+	return s.tenantAccountsCached(tenantID)[acc], nil
 }
 
 // DELETE /v1/recording/{call_id}/{track}: removes the track row AND

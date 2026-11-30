@@ -25,6 +25,7 @@ type WebhookStore interface {
 	ListWebhooks(ctx context.Context) ([]store.WebhookRow, error)
 	DeleteWebhook(ctx context.Context, id string) (int, error)
 	UpdateWebhook(ctx context.Context, id string, url *string, events []string, active *bool) (int, error)
+	UpdateWebhookTenant(ctx context.Context, id, tenantID string, url *string, events []string, active *bool) (int, error)
 	DeleteWebhookTenant(ctx context.Context, id, tenantID string) (int, error)
 }
 
@@ -213,6 +214,30 @@ func (s *Server) memPatchWebhookSub(id string, url *string, events []string, act
 	found := false
 	for i := range s.whMemSubs {
 		if s.whMemSubs[i].ID == id {
+			found = true
+			if url != nil {
+				s.whMemSubs[i].URL = *url
+			}
+			if events != nil {
+				s.whMemSubs[i].Events = events
+			}
+			if active != nil {
+				s.whMemSubs[i].Active = *active
+			}
+		}
+	}
+	s.cfgMu.Unlock()
+	return found
+}
+
+// memPatchWebhookSubTenant is memPatchWebhookSub with the tenant
+// binding in the match: a tenant cannot patch an operator subscription
+// or another tenant's.
+func (s *Server) memPatchWebhookSubTenant(id, tenant string, url *string, events []string, active *bool) bool {
+	s.cfgMu.Lock()
+	found := false
+	for i := range s.whMemSubs {
+		if s.whMemSubs[i].ID == id && s.whMemSubs[i].Tenant == tenant {
 			found = true
 			if url != nil {
 				s.whMemSubs[i].URL = *url
