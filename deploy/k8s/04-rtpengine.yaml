@@ -1,6 +1,9 @@
 # RTPengine: ng control 2223/udp from kamailio pods; media ports stay
 # pod-local for the bench (no real media in the load scenarios). For
-# production with media, switch to hostNetwork + a DaemonSet per node.
+# production with media, prefer an external host pool (Helm
+# media.rtpengine.host) or hostNetwork + DaemonSet per node — never
+# treat this ng-only Service as a full-media production path.
+# See: https://gvos-io.github.io/guide/cluster-architecture
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: rtpengine, namespace: gvos}

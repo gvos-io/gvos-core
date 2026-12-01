@@ -112,6 +112,18 @@ chart 的边界（按 values.yaml 设计）：
 3. **大客户/SaaS（M12 GA 起）**：Helm chart + 外部 Patroni PG + NATS 集群 + 媒体主机池。信令 HPA、控制面按容量扩，存储层 SLA 外置。
 4. **硬件基线**（继承容量报告口径）：媒体节点 16 vCPU / 32GB / 万兆；信令节点 8 vCPU / 16GB。压测环境与生产环境一致性写进交付报告。
 
+### 4.1 生产集群架构红线（对外口径）
+
+站点文档：[生产集群架构建议](https://gvos-io.github.io/guide/cluster-architecture)（中）· [Production cluster architecture](https://gvos-io.github.io/en/guide/cluster-architecture)（英）。仓库内与之对齐的要点：
+
+| 红线 | 说明 |
+|---|---|
+| 媒体默认出 K8s CNI | `media.rtpengine.host` 指向主机池；或专用节点 DaemonSet + `hostNetwork`；`deploy/k8s/04-rtpengine.yaml` 仅 bench |
+| SIP LB 不改端口 | Kamailio advertise = LB/VIP；公网端口 ≡ 监听端口 |
+| 粘性勿混用 | 边缘 Kamailio 通常无需 Call-ID 粘性；gv-core 多副本需要；RTPengine 要实例锚定 |
+| 验收分口径 | 信令/计费并发 ≠ 满媒体并发（单池约 7,500 通量级） |
+| SLA 拆分 | 控制面/信令可滚动；媒体实例消亡 = 其上通话中断；禁止对媒体盲目 HPA 缩容 |
+
 ## 5. 环境矩阵
 
 | 项 | 开发/自测 | POC/演示 | 生产（compose-ha） |
