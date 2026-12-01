@@ -3,6 +3,7 @@
 **栈**：`docker compose -p capbench`（gv-core ×1 + Kamailio 6.1.5 ×1 + RTPengine ×1 + PG 16 + Redis 7 + NATS 3 节点 R3 + SIPp demo-gw）
 **宿主**：Windows 开发机（Docker Desktop，i7-13700H，7.62GiB 可用内存，Linux VM 桥接网络）——**非服务器环境**，云上数字另见 runbook
 **口径**：hold60 并发场景（每通话保持 60s），`test/sipp/ladder2.sh`，质量门同 bench100（CDR↔ledger 逐分对账、dur0%、answer 覆盖）
+**媒体 / 录音**：**无真实 RTP**（SIPp 不收流）；**无录音编码/落盘负载**。本报告「2 万并发线」= **信令+计费面**，≠ 满媒体，≠ 开录音。满媒体端口池与录音容量须另测。
 **代码基线**：本工作树（v0.4.0 之后：DID 呼入 + dialog hash_size=14 + 限流 + F-7 重连）
 
 ---

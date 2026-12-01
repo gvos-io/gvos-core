@@ -3,6 +3,7 @@
 **栈**：`docker compose -p capbench` 全新起栈（本次**全部 force-recreate**，含 Kamailio/gv-core 镜像重建，基线为 2026-11-28 提交 `5005bae`：P0-P1 全量 + M10/M11 + 熔断 + 费率组 + SDK/MCP，**对 11-26 报告的 v0.4.0+ 基线新增 17 个提交**）
 **宿主**：同一 Windows 开发机（i7-13700H、7.62GiB、Docker Desktop）——非服务器环境
 **场景**：hold60 并发阶梯（`test/sipp/ladder2.sh`），1k→2k→5k→9k→17k→20k
+**媒体 / 录音**：与 11-26 阶梯相同——**无真实 RTP、无录音 IO**（信令+计费回归，非满媒体/开录音容量）
 **目的**：验证新 API 面（/v1/calls、熔断钩子、费率组、账户 disable 检查、5+ 新事件面）没有破坏 2 万线全链路正确性
 
 ---

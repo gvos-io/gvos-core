@@ -90,17 +90,25 @@ go test ./...
 
 ## 实测基准
 
-**开发机**（Windows Docker Desktop，全栈含信令+媒体+计费）与**阿里云 ECS 4 核**（同机 loadgen 口径），方法与原始数据见 [docs/bench/](docs/bench/)：
+**开发机**（Windows Docker Desktop）与**阿里云 ECS 4 核**（同机 loadgen），方法与原始数据见 [docs/bench/](docs/bench/)。
+
+**口径（必读）**：下表默认是 **信令 + 计费面**——场景为 hold60/ladder（INVITE→保持→BYE），**SIPp 不收真实 RTP**，**不含录音编码/落盘负载**。满媒体与开录音成本完全不同，**不可用同一并发数字外推**（端口池/录音见站点 [容量说明](https://gvos-io.github.io/guide/capacity-media-ports) 与 [实测基准](https://gvos-io.github.io/product/benchmarks)）。
 
 | 指标 | 开发机 | 云 ECS 4 核 |
 |---|---|---|
-| 全栈 100CPS × 1 万通 | **10000/10000**（PDD p99 5ms） | **100%**（PDD p99 4ms） |
+| 全栈 100CPS × 大批次（无真实媒体） | **10000/10000**（PDD p99 5ms） | **100%**（PDD p99 4ms） |
 | bill-lock RPC | p50 2.8ms（3 节点 R3） | p99 4-6ms |
-| 并发通话 | **9,853 同时在线**（CPU 余量大） | **2,000 精确保持**（duration=61s 全对） |
+| 并发通话（无真实媒体 · 无录音负载） | **9,853 同时在线**（CPU 余量大） | **2,000 精确保持**（duration=61s 全对；**可承诺保守值**） |
 | 20 万注册 | — | **199,552/200,000 = 99.78%** @36/s × 95min |
 | 对账 | CDR = ledger 逐分零漂移（多轮 1 万通级验证） | 同左 |
 
-> 200CPS+ 的测量上限是压测机（SIPp/桥接）自限——栈侧计数器全绿、CPU<30%。生产 Linux 节点 + 横向扩展的完整容量矩阵见 [云上天花板报告](docs/bench/cloud-ceiling-2026-11-21.md)。
+| 口径 | 状态 |
+|---|---|
+| 信令+计费 · 无真实 RTP · 无录音 IO | 上表 + 阶梯约 2 万线（开发机） |
+| 满媒体（双向 RTP） | 功能/端口行为有验证；大规模容量按端口池另估，**未与上表同口径承诺** |
+| 开录音（fork/转码/OSS） | 功能链路有验证；**无与上表同规模的容量承诺** |
+
+> 200CPS+ 的测量上限常是压测机（SIPp/同机抢核）自限——栈侧计数器全绿、CPU&lt;30%。生产 Linux + loadgen 分离后的矩阵见 [云上天花板报告](docs/bench/cloud-ceiling-2026-11-21.md)。
 
 ## 事件总线（NATS）
 
@@ -127,7 +135,7 @@ go test ./...
 
 ### 容量与部署
 
-- **单机 2 万并发线已验证**（2026-11-26 阶梯压测 1k→20k 七档，CDR↔ledger 逐分零漂移、PDD p99 65ms @20k，见 [capacity ladder](docs/bench/capacity-ladder-2026-11-26.md)）；另有 100CPS 全栈/20 万注册既有实测（[bench10 2026-11-22](docs/bench/bench10-report-2026-11-22.md)）；300CPS+ 需 loadgen 与被测栈分离复测
+- **单机约 2 万并发线已验证（信令+计费 · 无真实媒体 · 无录音负载）**（2026-11-26 阶梯 1k→20k，CDR↔ledger 零漂移、PDD p99 65ms @20k，见 [capacity ladder](docs/bench/capacity-ladder-2026-11-26.md)）；另有 100CPS 全栈/20 万注册实测（[bench10 2026-11-22](docs/bench/bench10-report-2026-11-22.md)）；300CPS+ 需 loadgen 分离；**满媒体/开录音勿套用该数字**
 - 多副本运行时状态（余额/并发/CPS/风控滑窗/套餐用量/注册镜像）已收口 Redis（`GVOS_REDIS_URL`；未配置 = 单副本内存语义）；计费门 fail-closed，风控/套餐可用 `GVOS_RISK_MODE` / `GVOS_PKG_MODE` 切换。无 Redis 的 PG 模式：通话结算会同步扣减 `accounts.credit`（2026-11 修复），但充值/结算并发量大时仍建议配 Redis
 - **gv-core 多副本已解禁（粘性 + 远程结算）**：热路径呼叫态仍在本机 map（Interim/拆线），生产须 **Call-ID LB 粘性**；粘性失效时 Redis `callmeta`/`callsettled` 兜底单次结算（架构压测 4000 通双结算 0）。结算锁按「Call-ID + 起呼时刻」区分通话实例（Call-ID 复用设备不再丢结算）
 - 生产节点需设 `net.core.rmem_default=4MB`（UDP 缓冲，实测 416KB 在 200CPS 丢 401）

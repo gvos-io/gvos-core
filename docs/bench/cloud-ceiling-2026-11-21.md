@@ -3,7 +3,18 @@
 **环境**：阿里云 ECS 4核/7.3GB/99GB（Alibaba Cloud Linux 4，内核 6.6），Docker 24 + compose 2.26；gvos 全栈（NATS 3 节点 R3 + Kamailio children=32 + RTPengine + PG16 + Redis7）。**loadgen 与被测栈同机**（SIPp 容器）。
 **调优**：sysctl rmem_default=4MB/rmem_max=8MB（持久化 /etc/sysctl.d/99-gvos.conf）→ Kamailio SO_RCVBUF=4MB。
 
-## 容量天花板（4核 ECS，同机 loadgen 口径）
+**压测条件（本报告全部规模数字适用，除非另注）**：
+
+| 条件 | 本报告取值 |
+|---|---|
+| 媒体 | **无真实 RTP**（SIPp hold 场景不收流；非满媒体容量） |
+| 录音 | **无录音编码/落盘负载**（非开录音容量） |
+| 计费/CDR | **开启**（平账为质量门） |
+| loadgen | **与被测同机**（更高 CPS 失败优先怀疑压测端抢核） |
+
+满媒体与开录音 **不得** 直接套用下文「2000 并发 / 100CPS」数字；需独立复测。
+
+## 容量天花板（4核 ECS，同机 loadgen · 信令+计费面）
 
 | 维度 | 实测 | 判定 |
 |---|---|---|
