@@ -19,7 +19,7 @@
          FreeSWITCH（可选：B2BUA 通话保持/IVR 客户，P1 起挂载）
               │
 存储      PostgreSQL（账务/配置/CDR 权威，月分区）│ NATS（事件总线）
-         对象存储（录音/导出）│ Redis（规划中，见 §4.4）│ Prometheus + Grafana
+         RustFS/S3（录音/导出）│ Redis（规划中，见 §4.4）│ Prometheus + Grafana
 ```
 
 组件与载体清单：

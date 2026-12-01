@@ -63,7 +63,7 @@ type Server struct {
 	idem           *idemStore                // Idempotency-Key registry for money routes
 	rds            *rds.Client               // Redis runtime-state authority (nil = off, memory authoritative)
 	recpipe        *recpipe.Uploader         // recording pipeline (nil = off)
-	recStore       recpipe.Storage           // archive backend (LocalFS or MinIO/S3)
+	recStore       recpipe.Storage           // archive backend (LocalFS or S3/RustFS)
 	whDispatch     *webhook.Dispatcher       // outbound webhook fan-out (nil = off)
 	whStore        WebhookStore              // subscription storage (nil = memory-local)
 	whMemSubs      []webhook.Subscription    // memory-mode subscriptions (whStore==nil); cfgMu-guarded
@@ -1075,8 +1075,8 @@ func SetClock(s *Server, now func() time.Time) { s.calls.SetClock(now) }
 // AttachRecording wires the recording pipeline: output dir scanner +
 // archive backend + PG index. Empty output = pipeline off.
 // Backend selection: when GVOS_RECORDING_S3_ENDPOINT (+ AK/SK/BUCKET)
-// is set, use MinIO/S3 (OSS-compatible) with presigned play URLs;
-// otherwise LocalFS under archiveDir (GVOS_RECORDING_ARCHIVE).
+// is set, use S3-compatible storage (RustFS / OSS) with presigned play
+// URLs; otherwise LocalFS under archiveDir (GVOS_RECORDING_ARCHIVE).
 func AttachRecording(s *Server, outputDir, archiveDir string) *recpipe.Uploader {
 	if outputDir == "" {
 		return nil
@@ -1114,7 +1114,7 @@ func recordingStorageFromEnv(archiveDir string) (recpipe.Storage, error) {
 		bucket = "gvos-recordings"
 	}
 	secure := os.Getenv("GVOS_RECORDING_S3_SECURE") != "0" && os.Getenv("GVOS_RECORDING_S3_SECURE") != "false"
-	return recpipe.NewMinIO(ep, ak, sk, bucket, secure)
+	return recpipe.NewS3(ep, ak, sk, bucket, secure)
 }
 
 // StartRecordingPipeline runs the uploader scan loop (call after the

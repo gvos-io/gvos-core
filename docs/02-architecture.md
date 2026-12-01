@@ -36,7 +36,7 @@
 ┌──────────────────────────────────────────────▼─────┐
 │ PostgreSQL(配置/账务/CDR 权威,月分区)✅              │
 │ NATS(事件总线,JetStream)✅ · Redis(运行时权威)✅     │
-│ 对象存储(录音归档)🎯(recording-plan) · Prometheus    │
+│ RustFS/S3(录音归档)🎯(recording-plan) · Prometheus   │
 │ + Grafana ✅ · Patroni 🎯(PG 自动故障切换)            │
 └────────────────────────────────────────────────────┘
 ```

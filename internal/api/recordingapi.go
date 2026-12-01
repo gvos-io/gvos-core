@@ -1,6 +1,6 @@
 // Recording play API (recording-oss-upgrade-plan R3): resolves a
 // call's tracks from the recordings table and streams the artifact
-// (LocalFS) or redirects to a presigned GET URL (S3/MinIO/OSS).
+// (LocalFS) or redirects to a presigned GET URL (S3/RustFS/OSS).
 package api
 
 import (
@@ -117,11 +117,11 @@ func (s *Server) presignRecording(r *http.Request, locator string) string {
 	if !ok {
 		return ""
 	}
-	m, ok := s.recStore.(*recpipe.MinIO)
+	store, ok := s.recStore.(*recpipe.S3)
 	if !ok {
 		return ""
 	}
-	key, ok := m.ObjectKeyFromLocator(locator)
+	key, ok := store.ObjectKeyFromLocator(locator)
 	if !ok {
 		return ""
 	}

@@ -14,8 +14,8 @@ import (
 
 // s3Stub is a minimal S3-compatible endpoint: PUT/GET/HEAD object +
 // HEAD bucket (minio-go's MakeBucket/BucketExists). It validates the
-// MinIO backend's protocol behavior without a real server — the
-// compose minio service (same API) is the live counterpart.
+// S3 backend's protocol behavior without a real server — the compose
+// rustfs service (same API) is the live counterpart (deploy/verify-rustfs).
 func s3Stub(t *testing.T) (*httptest.Server, *sync.Map) {
 	objects := &sync.Map{} // key -> bytes
 	mux := http.NewServeMux()
@@ -49,14 +49,14 @@ func s3Stub(t *testing.T) (*httptest.Server, *sync.Map) {
 	return httptest.NewServer(mux), objects
 }
 
-func TestMinIOBackendRoundTrip(t *testing.T) {
+func TestS3BackendRoundTrip(t *testing.T) {
 	srv, objects := s3Stub(t)
 	defer srv.Close()
 
 	// secure=false: the stub serves plain HTTP.
-	m, err := NewMinIO(srv.URL[len("http://"):], "ak", "sk", "recordings", false)
+	m, err := NewS3(srv.URL[len("http://"):], "ak", "sk", "recordings", false)
 	if err != nil {
-		t.Fatalf("NewMinIO: %v", err)
+		t.Fatalf("NewS3: %v", err)
 	}
 	src := filepath.Join(t.TempDir(), "agent.mp3")
 	os.WriteFile(src, []byte("recorded-audio-bytes"), 0o644)

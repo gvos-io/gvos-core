@@ -39,7 +39,7 @@
 ### 信令与媒体边缘
 
 - Kamailio 6.1.5 + nats 模块：鉴权 htable 缓存、IP 准入、异步 bill-lock RPC（suspend/resume 4 分片回复消费）、重传吸收、网关门限故障切换
-- RTPengine 26.3.1.4 用户态转发（端口池 30k）、录音管道（pcap→MP3→OSS）、20 万注册实测承载
+- RTPengine 26.3.1.4 用户态转发（端口池 30k）、录音管道（pcap→MP3→RustFS/S3）、20 万注册实测承载
 
 ### 事件驱动与集成
 

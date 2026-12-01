@@ -4,6 +4,11 @@ All notable changes to gvos-core follow this file. Format: Keep a Changelog; ver
 
 ## [Unreleased]
 
+### Changed — recording object store: MinIO → RustFS
+- Compose `recording` profile now runs `rustfs/rustfs` (S3-compatible) instead of the archived MinIO community image; env keys are `RUSTFS_*` / `GVOS_RUSTFS_*` plus existing `GVOS_RECORDING_S3_*`.
+- `recpipe` archive backend renamed `MinIO` → `S3` (`NewS3`); still uses the minio-go S3 SDK. Live check: `go run ./deploy/verify-rustfs`.
+- Docs/site quick-start and ops manual updated (no MinIO server dependency in the demo stack).
+
 ### Fixed — audit closeout + scale follow-through (2026-11-30)
 - **CDR dest index** (`migrations/019_cdr_dest_index.sql`): the 62.8M-row bench's dest filter was a parallel seq scan (125s). 62.8M rows is the accepted dataset; the report no longer asks for a 100M reload.
 - **Recording reads are tenant-scoped** (P1-3): admin/operator still see every call; a tenant/agent key sees a call only when it sits in their account tree, and a miss is 404. Delete stays admin-only. Recording and `/v1/calls` join the caller rate limit.

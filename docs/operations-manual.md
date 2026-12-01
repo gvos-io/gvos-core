@@ -8,7 +8,7 @@
 ## 0. 生产前必须完成的加固
 
 - **更换全部演示凭据**：本地 compose 从 `deploy/.env.example` 复制为
-  `deploy/.env`（已 gitignore）后改掉 admin token / PG / NATS / MinIO /
+  `deploy/.env`（已 gitignore）后改掉 admin token / PG / NATS / RustFS /
   Grafana 口令；k8s 按 `deploy/k8s/secrets.example.yaml` 创建
   `gvos-secrets` 与 `nats-auth`，**清单内不再写明文口令**。NATS 总线承载
   呼叫控制（bill-lock RPC、结束事件、配置广播），无凭据连接被拒
@@ -84,10 +84,24 @@ docker logs gvos-rtpengine-1 # 媒体面
 docker exec gvos-postgres-1 pg_dump -U gvos -Fc gvos \
   > backup/gvos-$(date +%F).dump
 
-# 录音文件（独立卷）
+# 录音 spool（pcap / 转码中间产物）
 docker run --rm -v gvos_recdata:/data -v $PWD/backup:/b alpine \
   tar czf /b/recording-$(date +%F).tgz -C /data .
+
+# RustFS 对象卷（`--profile recording`；S3 归档本尊）
+docker run --rm -v deploy_rustfs-data:/data -v $PWD/backup:/b alpine \
+  tar czf /b/rustfs-$(date +%F).tgz -C /data .
 ```
+
+录音对象存储（RustFS）冒烟：
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile recording up -d rustfs
+go run ./deploy/verify-rustfs   # Put / PresignGet / Delete
+```
+
+凭据见 `deploy/.env` 的 `RUSTFS_*` 与 `GVOS_RECORDING_S3_*`（S3 API
+`:29000`，控制台 `:29001`）。
 
 ### 2.2 恢复
 

@@ -119,7 +119,7 @@ func main() {
 		api.AttachBlocklistFeeds(s, spec, feedCtx)
 	}
 	// Recording pipeline (R2/R3): on when GVOS_RECORDING_OUTPUT is set.
-	// Archive: LocalFS (GVOS_RECORDING_ARCHIVE) or S3/MinIO/OSS via
+	// Archive: LocalFS (GVOS_RECORDING_ARCHIVE) or S3 (RustFS/OSS) via
 	// GVOS_RECORDING_S3_ENDPOINT + _AK/_SK/_BUCKET (presigned play).
 	recOut := os.Getenv("GVOS_RECORDING_OUTPUT")
 	if recOut != "" {

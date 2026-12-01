@@ -1,8 +1,8 @@
 // storage.go: the object-storage seam for the recording pipeline
-// (recording-oss-upgrade-plan §2.2). LocalFS is the POC/POC-grade
-// backend; OSS (aliyun-sdk-oss or minio-go S3-compatible) plugs into
-// the same interface once credentials exist — the R0-era decision
-// that the Go uploader is the only OSS exit stays unchanged.
+// (recording-oss-upgrade-plan §2.2). LocalFS is the POC-grade backend;
+// S3-compatible stores (local RustFS, aliyun OSS S3 mode, …) plug into
+// the same interface via the minio-go S3 SDK — the R0-era decision that
+// the Go uploader is the only OSS exit stays unchanged.
 package recpipe
 
 import (
@@ -96,22 +96,23 @@ func fileModTime(path string) time.Time {
 	return st.ModTime()
 }
 
-// ---- S3/MinIO backend (the OSS-compatible exit) ----
+// ---- S3-compatible backend (the OSS-compatible exit) ----
 
-// MinIO stores objects on any S3-compatible endpoint (MinIO for
-// on-prem, aliyun OSS S3-compatible mode for cloud). Enabled via
+// S3 stores objects on any S3-compatible endpoint (compose RustFS for
+// local demos; aliyun OSS S3 mode in production). Enabled via
 // GVOS_RECORDING_S3_ENDPOINT (+ _AK/_SK/_BUCKET); GVOS_RECORDING_S3_SECURE
-// selects TLS (default on).
-type MinIO struct {
+// selects TLS (default on). The client library is minio-go (S3 SDK), not
+// a MinIO server dependency.
+type S3 struct {
 	Client *minio.Client
 	Bucket string
 	scheme string
 }
 
-// NewMinIO builds the backend from the env tuple; a failed client
+// NewS3 builds the backend from the env tuple; a failed client
 // construction is a hard error (the pipeline refuses to run without
 // its archive).
-func NewMinIO(endpoint, accessKey, secretKey, bucket string, secure bool) (*MinIO, error) {
+func NewS3(endpoint, accessKey, secretKey, bucket string, secure bool) (*S3, error) {
 	cli, err := minio.New(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(accessKey, secretKey, ""),
 		Secure: secure,
@@ -124,15 +125,15 @@ func NewMinIO(endpoint, accessKey, secretKey, bucket string, secure bool) (*MinI
 	if err := cli.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
 		exists, eb := cli.BucketExists(ctx, bucket)
 		if !exists || eb != nil {
-			return nil, fmt.Errorf("minio bucket %s: %w", bucket, err)
+			return nil, fmt.Errorf("s3 bucket %s: %w", bucket, err)
 		}
 	}
-	return &MinIO{Client: cli, Bucket: bucket, scheme: "http"}, nil
+	return &S3{Client: cli, Bucket: bucket, scheme: "http"}, nil
 }
 
 // Put streams the local file into the bucket (multipart by the SDK).
-func (m *MinIO) Put(ctx context.Context, objectKey, localPath string) (string, error) {
-	_, err := m.Client.FPutObject(ctx, m.Bucket, objectKey, localPath,
+func (s *S3) Put(ctx context.Context, objectKey, localPath string) (string, error) {
+	_, err := s.Client.FPutObject(ctx, s.Bucket, objectKey, localPath,
 		minio.PutObjectOptions{
 			ContentType:          "audio/mpeg",
 			DisableContentSha256: false, // single-shot PUT (S3-simple); streaming chunked mode breaks naive proxies
@@ -140,24 +141,24 @@ func (m *MinIO) Put(ctx context.Context, objectKey, localPath string) (string, e
 	if err != nil {
 		return "", err
 	}
-	return m.Locator(objectKey), nil
+	return s.Locator(objectKey), nil
 }
 
 // Delete removes the object.
-func (m *MinIO) Delete(ctx context.Context, objectKey string) error {
-	return m.Client.RemoveObject(ctx, m.Bucket, objectKey, minio.RemoveObjectOptions{})
+func (s *S3) Delete(ctx context.Context, objectKey string) error {
+	return s.Client.RemoveObject(ctx, s.Bucket, objectKey, minio.RemoveObjectOptions{})
 }
 
 // Kind implements Storage.
-func (m *MinIO) Kind() string { return "s3" }
+func (s *S3) Kind() string { return "s3" }
 
 // Locator is the canonical object URI (play API resolves via the SDK).
-func (m *MinIO) Locator(objectKey string) string {
-	return fmt.Sprintf("s3://%s/%s", m.Bucket, objectKey)
+func (s *S3) Locator(objectKey string) string {
+	return fmt.Sprintf("s3://%s/%s", s.Bucket, objectKey)
 }
 
 // ObjectKeyFromLocator parses s3://bucket/key → key (same bucket assumed).
-func (m *MinIO) ObjectKeyFromLocator(locator string) (string, bool) {
+func (s *S3) ObjectKeyFromLocator(locator string) (string, bool) {
 	const pfx = "s3://"
 	if !strings.HasPrefix(locator, pfx) {
 		return "", false
@@ -171,11 +172,11 @@ func (m *MinIO) ObjectKeyFromLocator(locator string) (string, bool) {
 }
 
 // PresignGet implements Presigner (R3 OSS play path).
-func (m *MinIO) PresignGet(ctx context.Context, objectKey string, ttl time.Duration) (string, error) {
+func (s *S3) PresignGet(ctx context.Context, objectKey string, ttl time.Duration) (string, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
-	u, err := m.Client.PresignedGetObject(ctx, m.Bucket, objectKey, ttl, nil)
+	u, err := s.Client.PresignedGetObject(ctx, s.Bucket, objectKey, ttl, nil)
 	if err != nil {
 		return "", err
 	}

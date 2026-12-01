@@ -10,7 +10,7 @@
 |---|---|---|
 | R0 POC | ✅ | DUX spool + recording daemon 容器可建 |
 | R1 daemon 常驻 | ⚠️ | `deploy/recording*` + compose `profile: recording`；spool metadata 偶发 Unterminated 仍实验态 |
-| R2 Go uploader | ✅ | `internal/recpipe` + PG `recordings` + LocalFS / MinIO Storage |
+| R2 Go uploader | ✅ | `internal/recpipe` + PG `recordings` + LocalFS / S3（RustFS）Storage |
 | R3 调听 API | ✅ 本地流 / ✅ S3 **presigned**（本轮补齐） | `GET /v1/recording/...`；S3 时 302 + `presigned_url` |
 | R4 HA/K8s + lifecycle | ❌ | compose-ha/Helm 录音链路与 OSS lifecycle 仍缺 |
 
@@ -93,7 +93,7 @@ Go uploader（gv-core worker，新增）→ OSS + PG 索引 + NATS 事件
 
 | | rtpengine 原生 S3 | Go uploader（选定） |
 |---|---|---|
-| 可行性 | ❌ 发行包无此后端 | ✅ 原生 OSS 协议（`aliyun-sdk-oss` 或 minio-go S3 兼容客户端） |
+| 可行性 | ❌ 发行包无此后端 | ✅ S3 兼容协议（本地 RustFS；生产 aliyun OSS；客户端用 minio-go S3 SDK） |
 | 落库/事件 | 无 | 顺手写 PG 索引 + 发 NATS 事件，闭环完整 |
 | 本地清理 | 无生命周期管理 | 上传成功即删本地文件，磁盘零积压 |
 | 保留期 | 需桶生命周期策略 | OSS 桶 lifecycle 或 uploader 删前判断 |
