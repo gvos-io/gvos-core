@@ -68,8 +68,9 @@ type Server struct {
 	whStore        WebhookStore              // subscription storage (nil = memory-local)
 	whMemSubs      []webhook.Subscription    // memory-mode subscriptions (whStore==nil); cfgMu-guarded
 	gwMu           sync.Mutex                // serializes gateway full-set read-modify-write
-	feedsSpec      string                    // blocklist feed spec (admin face or boot env)
-	feedStop       func()                    // live feed-loop stop (nil = off)
+	feedsSpec      string                    // blocklist feed spec (cfgMu-guarded; admin face or boot env)
+	feedStop       func()                    // live feed-loop stop (feedMu-guarded; nil = off)
+	feedMu         sync.Mutex                // serializes the feed-loop stop→start lifecycle (never held with cfgMu)
 	accountIndex   []*account.Account        // sorted account snapshot cache (bench bug #7)
 	tenantSetCache map[string]tenantSetEntry // tenant→account-set cache (5s TTL)
 	keysEverLoaded bool                      // P0-1: legacy fallback dies once any key has existed
@@ -79,6 +80,7 @@ type Server struct {
 	origCalls      map[string]*store.CallRow // memory-mode origination rows
 	origIndex      map[string]bool           // live originated call ids (event hooks)
 	origDedup      map[string]time.Time      // (caller,callee) anti-storm window
+	origDedupSwept time.Time                 // last prune of origDedup (origMu)
 	redisLocks     bool                      // single-runner locks active (rollup/rebroadcast dedup)
 	bal            *account.BalanceR         // redis balance face (nil = in-memory authority)
 	events         *events.Publisher         // NATS event bus (nil = publishing off)
@@ -476,6 +478,15 @@ func (s *Server) newCallManager() *callcore.Manager {
 		}
 	}
 	m.SetRingTimeout(ring)
+	// Sweeper and orphan-ledger settles must run the same post-End
+	// pipeline as a BYE (package, CDR, PG). End by itself only moves
+	// the balance.
+	m.SetCDRHandler(func(cdr *callcore.CDR) {
+		s.finishCDR(context.Background(), cdr, callEndReq{
+			CallID:  cdr.CallID,
+			Release: cdr.Release,
+		})
+	})
 	// Zombie sweeper: calls with no Interim activity (LastActive)
 	// beyond the timeout — BYE never arrived — settle and teardown
 	// instead of leaking pre-answer locks. Long live calls that keep
@@ -1059,8 +1070,14 @@ func AttachBus(s *Server, pub *events.Publisher, webhookURL string) {
 // WorkerNames lists the running async workers for the startup log.
 func WorkerNames(s *Server) []string { return s.workerNames }
 
-// Shutdown drains the async workers and closes the event bus.
+// Shutdown stops the call manager's background loops, drains the async
+// workers and closes the event bus. The loops go first and are waited
+// for: main.go closes the Redis client right after this returns, and a
+// loop caught a tick later hit the closed handle.
 func Shutdown(s *Server) {
+	if s.calls != nil {
+		s.calls.StopBackground()
+	}
 	for _, c := range s.workers {
 		c.Stop()
 	}
@@ -1143,13 +1160,33 @@ func (s *Server) routeRatesLegacy(w http.ResponseWriter, r *http.Request) {
 // encoded into Priority (competitive-analysis §3.1: cheapest first per
 // destination prefix; the edge's lowest-priority-wins selection then
 // reproduces the order with zero edge changes).
+//
+// emitGatewaySet broadcasts the gateway payload. It carries TWO views
+// because the consumers want different things:
+//
+//	"gateways"  — the LCR route set for the signaling edge: tripped
+//	              gateways excluded, Priority overwritten by cost rank.
+//	"directory" — the full admin configuration for core replicas
+//	              (the publisher included — every replica applies its
+//	              own broadcasts): every gateway with its configured
+//	              Priority, Enabled, prefixes.
+//
+// Core replicas must NEVER apply the route set as their directory: a
+// tripped gateway would leave the config for good (unprobeable, and
+// the admin unlock face could not even find it), and every admin
+// priority would be clobbered by the transient LCR rank. Peers running
+// an older core ignore the extra key and fall back to "gateways".
+func (s *Server) emitGatewaySet() {
+	s.emit(events.SubjectCfgReload, map[string]any{
+		"entity": "gateway", "gateways": s.lcrGateways(), "directory": s.gws.Gateways(),
+	})
+}
+
 // onBreakerTransition fires on phase changes: the route set rebroadcasts
 // (tripped gateways leave it, half-open trails as the probe slot) and
 // the gvos.gw.breaker observation event rides along.
 func (s *Server) onBreakerTransition(gatewayID string, from, to gateway.BreakerState) {
-	s.emit(events.SubjectCfgReload, map[string]any{
-		"entity": "gateway", "gateways": s.lcrGateways(),
-	})
+	s.emitGatewaySet()
 	s.emit(events.SubjectGatewayBreaker, map[string]any{
 		"gateway_id": gatewayID, "from": string(from), "to": string(to),
 		"breaker": s.gwBreaker.View(gatewayID),
@@ -1276,27 +1313,37 @@ func AttachBlocklistFeeds(s *Server, spec string, ctx context.Context) (stop fun
 	return s.restartFeeds(ctx)
 }
 
-// restartFeeds (re)starts the dynamic feed loop for the live spec and
-// records its stop under cfgMu-protected state.
+// restartFeeds (re)starts the dynamic feed loop for the live spec.
+//
+// feedMu serializes the lifecycle (stop, then start): two overlapping
+// admin calls must never leave an orphan loop nobody can stop. The
+// previous loop is stopped OUTSIDE cfgMu on purpose — stop waits for an
+// in-flight fetch, and cfgMu sits on the call-start hot path (the rate
+// table read). Holding it across that wait wedged every INVITE.
 func (s *Server) restartFeeds(ctx context.Context) (stop func()) {
-	s.cfgMu.Lock()
+	s.feedMu.Lock()
+	defer s.feedMu.Unlock()
 	if s.feedStop != nil {
 		s.feedStop()
+		s.feedStop = nil
 	}
+	s.cfgMu.Lock()
 	s.feedsSpec = strings.TrimSpace(s.feedsSpec)
 	spec := s.feedsSpec
 	s.cfgMu.Unlock()
 	feeds := blocklist.ParseFeedSpec(spec)
 	if len(feeds) == 0 {
+		// Feeds off: drop the feed-sourced entries now instead of
+		// letting them linger until their TTL runs out.
+		s.blocklist.ReloadDynamic(nil)
 		log.Printf("blocklist feeds off (empty spec)")
 		return func() {}
 	}
-	stop = blocklist.RunFeedLoop(ctx, s.blocklist, feeds, s.blocklist.Snapshot(), 5*time.Minute, 15*time.Minute)
-	s.cfgMu.Lock()
-	s.feedStop = stop
-	s.cfgMu.Unlock()
+	loopCtx, cancel := context.WithCancel(ctx)
+	stopLoop := blocklist.RunFeedLoop(loopCtx, s.blocklist, feeds, 5*time.Minute, 15*time.Minute)
+	s.feedStop = func() { cancel(); stopLoop() }
 	log.Printf("blocklist feeds on: %d sources", len(feeds))
-	return stop
+	return s.feedStop
 }
 
 // AttachRedis wires the Redis runtime-state authority: the balance

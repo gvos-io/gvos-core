@@ -15,6 +15,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -36,8 +37,19 @@ const (
 
 // Client wraps go-redis with connection lifecycle.
 type Client struct {
-	rdb *redis.Client
+	// The handle is swapped by Close while other goroutines may still
+	// be reading it (background loops outlive the HTTP server), hence
+	// the atomic pointer.
+	rdb atomic.Pointer[redis.Client]
 }
+
+// closedHandle is what a closed Client hands out from now on: a client
+// whose pool is already closed, so every command returns an error.
+var closedHandle = func() *redis.Client {
+	c := redis.NewClient(&redis.Options{})
+	_ = c.Close()
+	return c
+}()
 
 // New parses the URL, pings once, and returns a ready client. A
 // failed ping is a hard error: the redis-adoption plan makes a
@@ -55,23 +67,43 @@ func New(url string) (*Client, error) {
 		_ = rdb.Close()
 		return nil, err
 	}
-	return &Client{rdb: rdb}, nil
+	c := &Client{}
+	c.rdb.Store(rdb)
+	return c, nil
 }
 
 // Close is idempotent.
 func (c *Client) Close() error {
-	if c == nil || c.rdb == nil {
+	if c == nil {
 		return nil
 	}
-	rdb := c.rdb
-	c.rdb = nil // poison the handle; double close is a no-op
+	rdb := c.rdb.Swap(closedHandle)
+	if rdb == nil || rdb == closedHandle {
+		return nil // never opened, or already closed
+	}
 	return rdb.Close()
 }
 
 // Raw exposes the underlying client for domain packages that need
 // commands this wrapper does not cover. Callers must apply
-// CallTimeout themselves.
-func (c *Client) Raw() *redis.Client { return c.rdb }
+// CallTimeout themselves. After Close it is a closed client — commands
+// fail with an error, they never panic. (It used to be nil: one more
+// command from a background loop after shutdown dereferenced it.)
+func (c *Client) Raw() *redis.Client {
+	if c == nil {
+		return closedHandle
+	}
+	return c.rdb.Load()
+}
+
+// client is Raw for the wrapper's own commands.
+func (c *Client) client() *redis.Client {
+	raw := c.rdb.Load()
+	if raw == nil {
+		return closedHandle
+	}
+	return raw
+}
 
 // script is a Lua script cached by SHA (EvalSha, Eval fallback).
 type script struct {
@@ -86,13 +118,13 @@ func NewScript(src string) *script {
 
 // Run evaluates the script with keys and args.
 func (s *script) Run(ctx context.Context, c *Client, keys []string, args ...any) (any, error) {
-	res := c.rdb.EvalSha(ctx, s.sha1, keys, args...)
+	res := c.client().EvalSha(ctx, s.sha1, keys, args...)
 	if err := res.Err(); err != nil {
 		// NOSCRIPT: first use after restart/flush — fall back to EVAL
 		// and the server re-caches the SHA. Prefix match, not exact:
 		// server builds differ slightly in the message tail.
 		if redis.HasErrorPrefix(err, "NOSCRIPT") {
-			res = c.rdb.Eval(ctx, s.src, keys, args...)
+			res = c.client().Eval(ctx, s.src, keys, args...)
 		} else {
 			return nil, err
 		}
@@ -103,7 +135,7 @@ func (s *script) Run(ctx context.Context, c *Client, keys []string, args ...any)
 // Acquire takes the single-runner lock (SET NX EX). Returns false
 // when another replica holds it — the caller skips this round.
 func (c *Client) Acquire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	ok, err := c.rdb.SetNX(ctx, Prefix+key, "1", ttl).Result()
+	ok, err := c.client().SetNX(ctx, Prefix+key, "1", ttl).Result()
 	return ok, err
 }
 

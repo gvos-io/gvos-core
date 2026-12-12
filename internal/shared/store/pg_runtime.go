@@ -100,6 +100,17 @@ func (p *PG) CompleteIdemKey(ctx context.Context, key string, status int, body, 
 	return nil
 }
 
+// ReleaseIdemKey drops a reservation whose request ended in a platform
+// failure (5xx): the key must stay retryable instead of replaying the
+// failure for the whole TTL.
+func (p *PG) ReleaseIdemKey(ctx context.Context, key string) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE key = $1`, key)
+	if err != nil {
+		return fmt.Errorf("release idempotency key: %w", err)
+	}
+	return nil
+}
+
 // LookupIdemKey returns the stored first response. done=false means
 // the reservation exists but the response is still in flight (or the
 // row was lost — callers treat it as free after the wait budget).
@@ -300,6 +311,23 @@ func (p *PG) QueryCDRs(ctx context.Context, q CDRQuery) ([]callcore.CDR, string,
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 50
 	}
+	// Account filters go to PG as uuid, not text: `account_id::text = $1`
+	// cannot use idx_cdr_account_time and seq-scans every partition
+	// (measured on 3M rows: 3.2s sparse-account, 506ms dense — vs 0.4ms
+	// and 0.1ms with the native comparison). A filter value that is not
+	// a canonical uuid can never match the column, exactly like the old
+	// text comparison — short-circuit to "no rows" instead of handing PG
+	// a value its uuid cast would reject with a 500.
+	if q.AccountID != "" && !isUUIDText(q.AccountID) {
+		return nil, "", nil
+	}
+	if len(q.Accounts) > 0 {
+		if ids := validUUIDs(q.Accounts); len(ids) == 0 {
+			return nil, "", nil
+		} else {
+			q.Accounts = ids
+		}
+	}
 	args := []any{}
 	conds := []string{}
 	var out []callcore.CDR
@@ -320,10 +348,10 @@ func (p *PG) QueryCDRs(ctx context.Context, q CDRQuery) ([]callcore.CDR, string,
 		conds = append(conds, fmt.Sprintf("(start_time, call_id) < (%s::timestamptz, %s)", bind(st), bind(cid)))
 	}
 	if q.AccountID != "" {
-		conds = append(conds, fmt.Sprintf("account_id::text = %s", bind(q.AccountID)))
+		conds = append(conds, fmt.Sprintf("account_id = %s::uuid", bind(q.AccountID)))
 	}
 	if len(q.Accounts) > 0 {
-		conds = append(conds, fmt.Sprintf("account_id::text = ANY(%s)", bind(q.Accounts)))
+		conds = append(conds, fmt.Sprintf("account_id = ANY(%s::uuid[])", bind(q.Accounts)))
 	}
 	if q.Dest != "" {
 		conds = append(conds, fmt.Sprintf("dest = %s", bind(q.Dest)))
@@ -396,6 +424,45 @@ func encodeCDRCursor(st time.Time, callID string) string {
 	return base64.URLEncoding.EncodeToString([]byte(st.Format(time.RFC3339Nano) + "|" + callID))
 }
 
+// isUUIDText reports whether s is canonical UUID text: 36 characters,
+// dashes at 8/13/18/23, hex elsewhere (either case — PG normalises).
+// uuid-typed columns only ever hold canonical values, so a filter
+// value failing this check can be short-circuited in Go to "matches
+// nothing" — identical to what the old `col::text = $1` comparison
+// returned, without handing PG a value whose ::uuid cast would fail
+// the whole query (22P02 → 500).
+func isUUIDText(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validUUIDs filters an id list to the values that can match a uuid
+// column (see isUUIDText).
+func validUUIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if isUUIDText(id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func decodeCDRCursor(cur string) (time.Time, string, error) {
 	raw, err := base64.URLEncoding.DecodeString(cur)
 	if err != nil {
@@ -451,7 +518,10 @@ func (p *PG) QueryAudit(ctx context.Context, entity, entityID, tenantID string, 
 		conds = append(conds, fmt.Sprintf("entity_id = %s", bind(entityID)))
 	}
 	if tenantID != "" {
-		conds = append(conds, fmt.Sprintf("tenant_id::text = %s", bind(tenantID)))
+		if !isUUIDText(tenantID) {
+			return nil, "", nil // cannot match a uuid column (see QueryCDRs)
+		}
+		conds = append(conds, fmt.Sprintf("tenant_id = %s::uuid", bind(tenantID)))
 	}
 	if cursor != "" {
 		id, err := decodeIDCursor(cursor)
@@ -512,6 +582,11 @@ func (p *PG) QueryLedger(ctx context.Context, accountID string, limit int, curso
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
+	// Native uuid comparison keeps idx_ledger_account_time usable; a
+	// non-uuid (or empty) id can never match — see QueryCDRs.
+	if !isUUIDText(accountID) {
+		return nil, "", nil
+	}
 	args := []any{}
 	conds := []string{}
 	bind := func(vals ...any) string {
@@ -522,7 +597,7 @@ func (p *PG) QueryLedger(ctx context.Context, accountID string, limit int, curso
 		}
 		return strings.Join(idx, ", ")
 	}
-	conds = append(conds, fmt.Sprintf("account_id::text = %s", bind(accountID)))
+	conds = append(conds, fmt.Sprintf("account_id = %s::uuid", bind(accountID)))
 	if cursor != "" {
 		id, err := decodeIDCursor(cursor)
 		if err != nil {
@@ -625,8 +700,11 @@ func (p *PG) UpdateAccountPatch(ctx context.Context, id string, name, rateGroup 
 
 // CountAccountChildren reports live child accounts (delete guard).
 func (p *PG) CountAccountChildren(ctx context.Context, id string) (int, error) {
+	if !isUUIDText(id) {
+		return 0, nil // cannot match a uuid column — same result as the old text comparison
+	}
 	var n int
-	if err := p.pool.QueryRow(ctx, `SELECT count(*) FROM accounts WHERE parent_id::text = $1 AND deleted_at IS NULL`, id).Scan(&n); err != nil {
+	if err := p.pool.QueryRow(ctx, `SELECT count(*) FROM accounts WHERE parent_id = $1::uuid AND deleted_at IS NULL`, id).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count account children: %w", err)
 	}
 	return n, nil
@@ -658,6 +736,13 @@ func (p *PG) TenantDaySpend(ctx context.Context, day string, accounts []string) 
 	if len(accounts) == 0 {
 		return 0, 0, nil
 	}
+	// Native uuid ANY: the text-cast form could not use the PK index.
+	// Non-uuid ids can never match and are dropped — all dropped means
+	// no rows, exactly what the old text comparison returned.
+	ids := validUUIDs(accounts)
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
 	var (
 		n    int
 		cost string
@@ -665,7 +750,7 @@ func (p *PG) TenantDaySpend(ctx context.Context, day string, accounts []string) 
 	err := p.pool.QueryRow(ctx, `
         SELECT coalesce(sum(calls), 0), coalesce(sum(cost)::text, '0')
         FROM usage_daily
-        WHERE day = $1::date AND account_id::text = ANY($2)`, day, accounts).Scan(&n, &cost)
+        WHERE day = $1::date AND account_id = ANY($2::uuid[])`, day, ids).Scan(&n, &cost)
 	if err != nil {
 		return 0, 0, fmt.Errorf("tenant day spend: %w", err)
 	}
@@ -676,53 +761,94 @@ func (p *PG) TenantDaySpend(ctx context.Context, day string, accounts []string) 
 	return n, amt, nil
 }
 
-// TransferCredit moves credit between two accounts in one transaction
-// (tenant→child allocation): balance check, both updates and both
-// ledger rows (transfer-out / transfer-in) are atomic. The tenant's
-// balance must cover the delta — a reseller cannot conjure credit.
-func (p *PG) TransferCredit(ctx context.Context, fromID, toID string, delta money.Amount, operator string) (fromBal, toBal money.Amount, err error) {
+// RecordTransfer journals a downward transfer (tenant→child
+// allocation) that the balance authority — Redis, or the in-memory
+// mirror when Redis is off — has ALREADY committed: both ledger rows
+// (transfer-out / transfer-in) and both snapshot balances, in one
+// transaction. Call admission never reserves against accounts.credit,
+// so this column cannot be the judge of a transfer; the record merely
+// copies the post-movement balances the authority returned and never
+// refuses.
+//
+// It replaces TransferCredit, which bound a boolean where the
+// post-movement balance belongs (`lr.account == fromID` as $3::numeric)
+// and so failed every PG-mode transfer at the ledger insert.
+func (p *PG) RecordTransfer(ctx context.Context, fromID, toID string, amt, fromBal, toBal money.Amount, operator string) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
-		return 0, 0, fmt.Errorf("transfer begin: %w", err)
+		return fmt.Errorf("transfer begin: %w", err)
 	}
 	defer tx.Rollback(ctx) // safe no-op after commit
 
-	var fromBalStr string
-	if err := tx.QueryRow(ctx, `
-        UPDATE accounts SET credit = credit - $1::numeric
-        WHERE id = $2::uuid AND deleted_at IS NULL AND credit >= $1::numeric
-        RETURNING credit::text`, delta.String(), fromID).Scan(&fromBalStr); err != nil {
-		return 0, 0, fmt.Errorf("transfer from %s: %w", fromID, err)
-	}
-	var toBalStr string
-	if err := tx.QueryRow(ctx, `
-        UPDATE accounts SET credit = credit + $1::numeric
-        WHERE id = $2::uuid AND deleted_at IS NULL
-        RETURNING credit::text`, delta.String(), toID).Scan(&toBalStr); err != nil {
-		return 0, 0, fmt.Errorf("transfer to %s: %w", toID, err)
+	// Deterministic row order, so two transfers that share an account
+	// cannot deadlock each other on the snapshot UPDATEs.
+	for _, ac := range []struct {
+		id      string
+		balance string
+	}{{fromID, fromBal.String()}, {toID, toBal.String()}} {
+		if _, err := tx.Exec(ctx, `
+            UPDATE accounts SET credit = $1::numeric
+            WHERE id = $2::uuid AND deleted_at IS NULL`, ac.balance, ac.id); err != nil {
+			return fmt.Errorf("transfer snapshot %s: %w", ac.id, err)
+		}
 	}
 	for _, lr := range []struct {
 		account string
 		delta   string
+		balance string
 		reason  string
-	}{{fromID, "-" + delta.String(), "transfer-out"}, {toID, delta.String(), "transfer-in"}} {
+	}{{fromID, "-" + amt.String(), fromBal.String(), "transfer-out"}, {toID, amt.String(), toBal.String(), "transfer-in"}} {
 		if _, err := tx.Exec(ctx, `
             INSERT INTO balance_ledger (account_id, delta, balance, reason, operator)
             VALUES ($1::uuid, $2::numeric, $3::numeric, $4, $5)`,
-			lr.account, lr.delta, lr.account == fromID, lr.reason, operator); err != nil {
-			return 0, 0, fmt.Errorf("transfer ledger: %w", err)
+			lr.account, lr.delta, lr.balance, lr.reason, operator); err != nil {
+			return fmt.Errorf("transfer ledger: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, 0, fmt.Errorf("transfer commit: %w", err)
+		return fmt.Errorf("transfer commit: %w", err)
 	}
-	if fromBal, err = money.FromDecimal(fromBalStr); err != nil {
-		return 0, 0, err
+	ledgerWritten.Inc(2)
+	return nil
+}
+
+// RemoveUnfundedChild deletes a child account whose provisioning did
+// not complete (the balance authority refused or was unreachable after
+// the row existed). Hard delete, unlike the API's soft delete, on
+// purpose: UNIQUE (tenant_id, username) is not partial, so a soft-deleted
+// row would keep the username taken and the tenant's retry would answer
+// 409. The guards make it a no-op for anything but that case — a row
+// created moments ago, directly under the given parent, that never
+// held credit and has no ledger history. Returns rows removed.
+func (p *PG) RemoveUnfundedChild(ctx context.Context, id, parentID string) (int, error) {
+	tag, err := p.pool.Exec(ctx, `
+        DELETE FROM accounts
+        WHERE id = $1::uuid AND parent_id = $2::uuid AND deleted_at IS NULL
+          AND credit = 0 AND created_at > now() - interval '10 minutes'
+          AND NOT EXISTS (SELECT 1 FROM balance_ledger WHERE account_id = $1::uuid)`,
+		id, parentID)
+	if err != nil {
+		return 0, fmt.Errorf("remove unfunded child: %w", err)
 	}
-	if toBal, err = money.FromDecimal(toBalStr); err != nil {
-		return 0, 0, err
+	return int(tag.RowsAffected()), nil
+}
+
+// RateGroupAvailableTo reports whether the named group exists AND is
+// owned by the tenant that owns rootAccountID (the tenant root the
+// caller is bound to). Rate groups are admin-defined and tenant-owned;
+// a tenant may put its children on its own books only.
+func (p *PG) RateGroupAvailableTo(ctx context.Context, name, rootAccountID string) (bool, error) {
+	var ok bool
+	err := p.pool.QueryRow(ctx, `
+        SELECT EXISTS (
+            SELECT 1 FROM rate_groups g
+            JOIN accounts a ON a.tenant_id = g.tenant_id
+            WHERE g.name = $1 AND a.id = $2::uuid AND a.deleted_at IS NULL)`,
+		name, rootAccountID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("rate group owner: %w", err)
 	}
-	return fromBal, toBal, nil
+	return ok, nil
 }
 
 // --- Origination calls resource (M11 F1) ----------------------------
@@ -814,7 +940,13 @@ func (p *PG) ListCalls(ctx context.Context, state string, accounts []string, lim
 		conds = append(conds, fmt.Sprintf("state = %s", bind(state)))
 	}
 	if len(accounts) > 0 {
-		conds = append(conds, fmt.Sprintf("account_id::text = ANY(%s)", bind(accounts)))
+		// Native uuid ANY keeps the index usable; a scope with no valid
+		// uuid can never match (see QueryCDRs).
+		ids := validUUIDs(accounts)
+		if len(ids) == 0 {
+			return nil, "", nil
+		}
+		conds = append(conds, fmt.Sprintf("account_id = ANY(%s::uuid[])", bind(ids)))
 	}
 	if cursor != "" {
 		st, id, err := decodeCDRCursor(cursor)
@@ -1025,13 +1157,25 @@ func (p *PG) EndRateRowsInGroup(ctx context.Context, group, prefix string) (int,
 
 // QueryDailyRange reads rollup rows across a day range (inclusive).
 func (p *PG) QueryDailyRange(ctx context.Context, fromDay, toDay, accountID string) ([]DailyReportRow, error) {
+	// Optional filters are assembled in Go so the uuid/date parameters
+	// are only bound when present — the old "($3 = '' OR ...::text = $3)"
+	// shape kept the PK index unusable (and relied on OR short-circuit
+	// to not cast the empty string).
+	if accountID != "" && !isUUIDText(accountID) {
+		return nil, nil // cannot match a uuid column
+	}
+	accountCond := ""
+	args := []any{fromDay, toDay}
+	if accountID != "" {
+		args = append(args, accountID)
+		accountCond = fmt.Sprintf(" AND account_id = $%d::uuid", len(args))
+	}
 	rows, err := p.pool.Query(ctx, `
         SELECT day::text, account_id::text, calls, answered, duration, billed_secs, cost
         FROM usage_daily
-        WHERE day >= $1::date AND day <= $2::date
-          AND ($3 = '' OR account_id::text = $3)
+        WHERE day >= $1::date AND day <= $2::date`+accountCond+`
         ORDER BY day DESC, cost DESC
-        LIMIT 5000`, fromDay, toDay, accountID)
+        LIMIT 5000`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query daily range: %w", err)
 	}

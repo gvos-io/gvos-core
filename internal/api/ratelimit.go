@@ -118,7 +118,7 @@ func (s *Server) withRateLimit(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		key := clientKey(r)
+		key := s.clientKey(r)
 		now := time.Now()
 		rl.mu.Lock()
 		doSweep := now.Sub(rl.lastSweep) > 10*time.Minute
@@ -138,14 +138,18 @@ func (s *Server) withRateLimit(next http.Handler) http.Handler {
 	})
 }
 
-// clientKey: hash of the bearer token when one is presented (each
-// key/token = its own bucket; the header is read directly because the
-// acl identity is injected into the request only inside the handlers,
-// after this middleware has run), else the source IP.
-func clientKey(r *http.Request) string {
+// clientKey picks the bucket for one request. A bearer token gets its
+// own bucket ONLY when the acl knows it (each real key/token = its own
+// bucket, the documented per-caller isolation). An unknown or revoked
+// token falls back to the source-IP bucket: keying by the raw presented
+// string let a caller bypass the per-IP limit entirely by rotating
+// random bearer values — every request minted a fresh full-burst
+// bucket — and grew the bucket map without bound (each random string
+// pinned a bucket for the whole 10-minute sweep horizon).
+func (s *Server) clientKey(r *http.Request) string {
 	const prefix = "Bearer "
 	if auth := r.Header.Get("Authorization"); len(auth) > len(prefix) && auth[:len(prefix)] == prefix {
-		if tok := strings.TrimSpace(auth[len(prefix):]); tok != "" {
+		if tok := strings.TrimSpace(auth[len(prefix):]); tok != "" && s.acl != nil && s.acl.Known(tok) {
 			sum := sha256.Sum256([]byte(tok))
 			return "key:" + hex.EncodeToString(sum[:6])
 		}

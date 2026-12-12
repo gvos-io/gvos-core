@@ -4,7 +4,7 @@
 // legs), uploads artifacts through a Storage backend, indexes them in
 // PostgreSQL, and emits gvos.recording.completed events.
 //
-// Pipeline position: rtpengine-recording daemon (DUX→MP3) writes
+// Pipeline position: rtpengine-recording daemon (DUX→WAV) writes
 // /output → recpipe (this package) → Storage + PG + NATS → the play
 // API serves presigned/stream URLs from the recordings table.
 package recpipe
@@ -32,10 +32,11 @@ type Recording struct {
 	SizeBytes int64
 }
 
-// outputFilenames look like <call-id>-<ssrc|mix>.mp3 (the daemon's
-// --output-pattern=%c-%t). The call-id may contain %-escapes
-// (%40 = '@') — they are normalized back.
-var outputNameRe = regexp.MustCompile(`^(?P<call>.+)-(?P<tag>[0-9a-f]{8,}|mix)\.(mp3|wav)$`)
+// outputFilenames look like <call-id>-<ssrc|mix>.wav (the daemon's
+// --output-pattern=%c-%t, --output-format=wav). The call-id may
+// contain %-escapes (%40 = '@') — they are normalized back.
+// MP3 is not accepted: the early-stage pipeline is WAV only.
+var outputNameRe = regexp.MustCompile(`^(?P<call>.+)-(?P<tag>[0-9a-f]{8,}|mix)\.wav$`)
 
 // ParseOutputName splits a daemon output filename into its call-id and
 // track hint. The SSRC→leg classification (agent/user) is NOT

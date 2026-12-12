@@ -78,13 +78,13 @@ func (l *LocalFS) Delete(_ context.Context, objectKey string) error {
 // Kind implements Storage.
 func (l *LocalFS) Kind() string { return "local" }
 
-// objectKeyFromPath derives a stable content-ish key: recordings/<ymd>/<hash>.mp3
+// objectKeyFromPath derives a stable content-ish key: recordings/<ymd>/<hash>.wav
 // (the call/track classification happens in the uploader; this is the
 // raw-landing layout used before classification).
 func objectKeyFromPath(localPath string, at time.Time) string {
 	sum := sha256.Sum256([]byte(localPath))
 	key := hex.EncodeToString(sum[:])[:16]
-	return fmt.Sprintf("recordings/%s/%s.mp3", at.Format("2006-01"), key)
+	return fmt.Sprintf("recordings/%s/%s.wav", at.Format("2006-01"), key)
 }
 
 // fileModTime is the metadata timestamp used for the month bucket.
@@ -135,7 +135,7 @@ func NewS3(endpoint, accessKey, secretKey, bucket string, secure bool) (*S3, err
 func (s *S3) Put(ctx context.Context, objectKey, localPath string) (string, error) {
 	_, err := s.Client.FPutObject(ctx, s.Bucket, objectKey, localPath,
 		minio.PutObjectOptions{
-			ContentType:          "audio/mpeg",
+			ContentType:          "audio/wav",
 			DisableContentSha256: false, // single-shot PUT (S3-simple); streaming chunked mode breaks naive proxies
 		})
 	if err != nil {

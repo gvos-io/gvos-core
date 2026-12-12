@@ -410,6 +410,35 @@ func (p *Publisher) Publish(subject string, payload any) {
 	}
 }
 
+// Enqueue is the non-blocking publish used by the billing answer.
+// false means the queue is full or the publisher is closed: the caller
+// persists the CDR itself instead of waiting out publishBudget and
+// then dropping the only copy.
+func (p *Publisher) Enqueue(subject string, payload any) bool {
+	if p == nil {
+		return false
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("NATS marshal failed (%s): %v", subject, err)
+		return false
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	ch := p.ch
+	p.mu.Unlock()
+	select {
+	case ch <- queued{subject: subject, data: data}:
+		return true
+	default:
+		log.Printf("NATS queue full, CDR will be persisted directly (%s)", subject)
+		return false
+	}
+}
+
 // pump drains the queue onto the transport. One goroutine per
 // publisher: ordering per subject is preserved, slow JetStream acks
 // are absorbed by the queue, not by callers. Edge aliases bypass the

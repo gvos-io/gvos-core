@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/gvos-io/gvos-core/internal/customerdomain/blocklist"
 	"github.com/gvos-io/gvos-core/internal/customerdomain/ipallow"
@@ -39,7 +38,7 @@ func (s *Server) handleBlocklist(w http.ResponseWriter, r *http.Request) {
 			Scope   string `json:"scope"` // src | dest
 			Pattern string `json:"pattern"`
 			IsRegex bool   `json:"is_regex"`
-			Remove  bool   `json:"remove"`
+			Remove  bool   `json:"remove"` // deprecated: legacy body-flag, rejected below
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
 			(req.Kind != "black" && req.Kind != "white") ||
@@ -141,7 +140,7 @@ func (s *Server) handleIPAllow(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req struct {
 			Rules        []ipallow.Rule `json:"rules"`
-			RemoveID     string         `json:"remove_id"`
+			RemoveID     string         `json:"remove_id"` // deprecated: legacy body-flag, rejected below
 			ConfirmEmpty bool           `json:"confirm_empty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -353,16 +352,16 @@ func (s *Server) handleBlocklistSourcesPut(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	feedCtx, feedCancel := context.WithCancel(context.Background())
-	t := time.AfterFunc(time.Hour, feedCancel) // safety: restarts re-arm
-	_ = t
-	stop := s.restartFeeds(feedCtx)
+	// The live spec is what restartFeeds parses: without this the new
+	// spec was only persisted, and the loop kept running the old one
+	// (or stayed off) until the next boot.
 	s.cfgMu.Lock()
-	s.feedStop = func() {
-		stop()
-		feedCancel()
-	}
+	s.feedsSpec = req.Spec
 	s.cfgMu.Unlock()
+	// No timer on the loop's context: a one-hour AfterFunc used to
+	// cancel it, so feeds silently stopped refreshing an hour after
+	// every PUT.
+	s.restartFeeds(context.Background())
 	s.audit(r, "replace", "blocklist_feeds", "", nil, map[string]any{"spec": req.Spec, "feeds": len(feeds)})
 	writeJSON(w, 200, map[string]any{"feeds": len(feeds), "spec": req.Spec})
 }
@@ -379,12 +378,12 @@ func (s *Server) handleBlocklistSourcesDelete(w http.ResponseWriter, r *http.Req
 		}
 	}
 	s.cfgMu.Lock()
-	if s.feedStop != nil {
-		s.feedStop()
-		s.feedStop = nil
-	}
 	s.feedsSpec = ""
 	s.cfgMu.Unlock()
+	// Stops the loop with cfgMu released (restartFeeds owns the
+	// ordering); this call used to block forever on the loop's stop
+	// while holding cfgMu for writing, which froze every call start.
+	s.restartFeeds(context.Background())
 	s.audit(r, "delete", "blocklist_feeds", "", nil, nil)
 	writeJSON(w, 200, map[string]any{"feeds_off": true})
 }

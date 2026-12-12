@@ -4,6 +4,9 @@ All notable changes to gvos-core follow this file. Format: Keep a Changelog; ver
 
 ## [Unreleased]
 
+### Changed — recording format is WAV only
+- Early-stage recording drops MP3. `rtpengine-recording` uses `--output-format=wav` (compose profile and `recording.Dockerfile`). recpipe ingests `.wav` only, object keys and the play response are `audio/wav`.
+
 ### Changed — recording object store: MinIO → RustFS
 - Compose `recording` profile now runs `rustfs/rustfs` (S3-compatible) instead of the archived MinIO community image; env keys are `RUSTFS_*` / `GVOS_RUSTFS_*` plus existing `GVOS_RECORDING_S3_*`.
 - `recpipe` archive backend renamed `MinIO` → `S3` (`NewS3`); still uses the minio-go S3 SDK. Live check: `go run ./deploy/verify-rustfs`.

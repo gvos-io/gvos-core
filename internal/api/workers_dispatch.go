@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -108,6 +109,22 @@ var teardownTarget = os.Getenv("GVOS_KAMAILIO_RPC")
 // the executor is down. This function is the offline seam: a direct
 // JSON-RPC dlg.terminate_dlg for the no-bus / NATS-down shape, so the
 // <1s forced-release budget has a second road to the edge.
+// Shared HTTP clients for the dispatch seams. A per-call &http.Client{}
+// builds (and throws away) a fresh Transport — no connection reuse, a
+// full TCP handshake per teardown on the forced-release hot path, and
+// sockets lingering in TIME_WAIT under load.
+var (
+	teardownRPCClient = &http.Client{Timeout: 2 * time.Second}
+	webhookPostClient = &http.Client{Timeout: 5 * time.Second}
+)
+
+// drainBody reads (bounded) and closes a response body so the
+// keep-alive connection returns to the pool.
+func drainBody(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+}
+
 func dispatchTeardown(callID, reason string) {
 	if teardownTarget == "" {
 		log.Printf("TEARDOWN dispatch call=%s reason=%s (no GVOS_KAMAILIO_RPC: bus path only)", callID, reason)
@@ -118,21 +135,20 @@ func dispatchTeardown(callID, reason string) {
 		"jsonrpc": "2.0", "method": "dlg.terminate_dlg",
 		"params": []any{callID}, "id": 1,
 	})
-	client := &http.Client{Timeout: 2 * time.Second}
 	req, err := http.NewRequest(http.MethodPost, teardownTarget, bytes.NewReader(body))
 	if err != nil {
 		log.Printf("TEARDOWN rpc build failed for %s: %v", callID, err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
+	resp, err := teardownRPCClient.Do(req)
 	if err != nil {
 		// Bus path remains: the durable consumer redelivers, and the
 		// Kamailio subscription may already have handled it.
 		log.Printf("TEARDOWN rpc failed for %s (bus path unaffected): %v", callID, err)
 		return
 	}
-	defer resp.Body.Close()
+	defer drainBody(resp)
 	if resp.StatusCode >= 300 {
 		log.Printf("TEARDOWN rpc rejected for %s: status %d", callID, resp.StatusCode)
 	}
@@ -257,18 +273,17 @@ func StartWebhookDispatcher(s *Server) *events.Consumer {
 // postWebhook delivers one event. 2xx = done; anything else (network,
 // timeout, 5xx, 4xx) is a redelivery-worthy failure.
 func postWebhook(url string, payload []byte) error {
-	client := &http.Client{Timeout: 5 * time.Second}
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GVOS-Event", events.SubjectCDRCompleted)
-	resp, err := client.Do(req)
+	resp, err := webhookPostClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainBody(resp)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return &webhookStatusError{code: resp.StatusCode}
 	}
@@ -284,7 +299,17 @@ func (e *webhookStatusError) Error() string {
 // gatewayApply applies one decoded cfg.reload gateway payload (the
 // full-array set; idempotent). Shared by the bus subscriber and tests.
 func (s *Server) gatewayApply(m map[string]any) error {
-	raw, err := json.Marshal(m["gateways"])
+	// Core replicas own the gateway CONFIGURATION, not the route set:
+	// apply "directory" (the full admin set, configured priorities) when
+	// the publisher sent it, and fall back to "gateways" only for
+	// payloads from an older core. Applying the LCR route set as the
+	// directory dropped tripped gateways from the config for good and
+	// overwrote admin priorities with the transient cost rank.
+	src := m["directory"]
+	if src == nil {
+		src = m["gateways"]
+	}
+	raw, err := json.Marshal(src)
 	if err != nil {
 		return err
 	}
@@ -423,7 +448,7 @@ func StartCfgRebroadcaster(s *Server) {
 				return
 			}
 		}
-		s.emit(events.SubjectCfgReload, map[string]any{"entity": "gateway", "gateways": s.lcrGateways()})
+		s.emitGatewaySet()
 		// ip_allowlist: pre-joined CIDR lists (ipAllowPayload) —
 		// the edge cannot rebuild them from the rules array.
 		s.emit(events.SubjectCfgReload, ipAllowPayload(s.ipallow.Rules()))
@@ -556,6 +581,17 @@ func StartStatsSvc(s *Server) {
 // rebuilds from their own list; blocklist reloads require PG.
 func StartCfgReloadSubscriber(s *Server) {
 	if err := s.events.Subscribe(events.SubjectCfgReload, func(data []byte) {
+		s.applyCfgReload(data)
+	}); err != nil {
+		log.Printf("cfg-reload subscriber disabled: %v", err)
+	}
+}
+
+// applyCfgReload is the body of the gvos.cfg.reload subscriber, on its
+// own so every apply path can be driven directly in tests — each one
+// runs on every replica, the publisher included.
+func (s *Server) applyCfgReload(data []byte) {
+	{
 		var r struct {
 			Entity string `json:"entity"`
 		}
@@ -604,6 +640,15 @@ func StartCfgReloadSubscriber(s *Server) {
 					return
 				}
 				s.acl.Reset(keys)
+				if len(keys) > 0 {
+					// P0-1, sticky: a replica that has seen real keys
+					// must never fall back to the legacy constant
+					// token — including after a later revoke-all reset
+					// (the flag previously armed only at boot/mint, so
+					// a bus-fed replica revived the legacy token once
+					// the table emptied).
+					s.keysEverLoaded = true
+				}
 				log.Printf("CFG-RELOAD api keys reloaded via bus (%d)", len(keys))
 			}
 		case "gateway":
@@ -680,6 +725,28 @@ func StartCfgReloadSubscriber(s *Server) {
 				log.Printf("CFG-RELOAD account deleted via bus (%s)", op.Account.ID)
 				return
 			}
+			// Every replica runs this, the publisher included. On a
+			// replica that already holds the account only the management
+			// fields move: Credit is never part of an update (PATCH
+			// cannot move money), and a whole-record Put stamped the
+			// publisher's balance over a settle or top-up that landed
+			// after it built the payload — in memory mode that is real
+			// money. First sight of the account takes the full record.
+			if a, err := s.store.Update(op.Account.ID, func(a *account.Account) {
+				a.Username, a.Name, a.ParentID = op.Account.Username, op.Account.Name, op.Account.ParentID
+				a.RateGroup, a.Postpaid = op.Account.RateGroup, op.Account.Postpaid
+				a.MaxDebt, a.Concurrent, a.CPS = op.Account.MaxDebt, op.Account.MaxConcurrent, op.Account.MaxCPS
+				a.LowBalance, a.Enabled = op.Account.LowBalance, op.Account.Enabled
+			}); err == nil {
+				s.dropAccountIndex()
+				s.cfgMu.Lock()
+				if s.userIndex != nil {
+					s.userIndex[a.Username] = a.ID
+				}
+				s.cfgMu.Unlock()
+				log.Printf("CFG-RELOAD account fields applied via bus (%s %s)", a.ID, a.Username)
+				return
+			}
 			a := &account.Account{
 				ID: op.Account.ID, Username: op.Account.Username, Name: op.Account.Name,
 				ParentID: op.Account.ParentID, RateGroup: op.Account.RateGroup,
@@ -708,11 +775,12 @@ func StartCfgReloadSubscriber(s *Server) {
 				log.Printf("CFG-RELOAD credit bad payload: %v", err)
 				return
 			}
-			if a, err := s.store.Get(op.AccountID); err != nil {
+			// Balance only: a Get → Put of the whole record here wrote
+			// a stale copy of every management field back.
+			if err := s.store.SetCredit(op.AccountID, op.Credit); err != nil {
 				log.Printf("CFG-RELOAD credit skipped (%s unknown on this replica): %v", op.AccountID, err)
 			} else {
-				a.Credit = op.Credit
-				_ = s.store.Put(a)
+				s.dropAccountIndex()
 				log.Printf("CFG-RELOAD credit applied via bus (%s -> %s)", op.AccountID, op.Credit)
 			}
 		case "recording":
@@ -779,8 +847,6 @@ func StartCfgReloadSubscriber(s *Server) {
 		default:
 			log.Printf("CFG-RELOAD unknown entity %q ignored", r.Entity)
 		}
-	}); err != nil {
-		log.Printf("cfg-reload subscriber disabled: %v", err)
 	}
 }
 

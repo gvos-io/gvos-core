@@ -11,6 +11,8 @@ package api
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"log"
 	"net/http"
 	"strings"
@@ -37,11 +39,26 @@ func newIdemStore() *idemStore { return &idemStore{seen: map[string]*idemRecord{
 
 const idemTTL = 24 * time.Hour
 
-// idemFullKey namespaces the client key by the concrete request so a
-// header collision across routes (or across resource ids) cannot
-// replay a foreign response.
+// idemCaller fingerprints the presented credential. The registry key
+// MUST carry the caller identity: without it, tenant B sending the
+// same client key as tenant A was served A's stored response verbatim —
+// A's account ids, SIP credentials and balances across the tenancy
+// boundary, while B's own request never ran. The hash (not the token)
+// keeps the credential out of the map and the PG table.
+func idemCaller(r *http.Request) string {
+	cred := r.Header.Get("Authorization")
+	if cred == "" {
+		return "anon"
+	}
+	sum := sha256.Sum256([]byte(cred))
+	return hex.EncodeToString(sum[:8])
+}
+
+// idemFullKey namespaces the client key by the concrete request AND
+// the caller, so a header collision across routes, resource ids or
+// tenants cannot replay a foreign response.
 func idemFullKey(r *http.Request, clientKey string) string {
-	return r.Method + " " + r.URL.Path + "|" + clientKey
+	return r.Method + " " + r.URL.Path + "|" + idemCaller(r) + "|" + clientKey
 }
 
 // idemReplay writes a stored response verbatim.
@@ -75,6 +92,15 @@ func (s *Server) withIdempotency(next http.HandlerFunc) http.HandlerFunc {
 		s.pruneIdem(idemTTL)
 		s.idem.mu.Lock()
 		rec, ok := s.idem.seen[full]
+		// A cached 5xx is a PLATFORM failure, not an outcome of the
+		// request: replaying it for 24h would pin the key long after
+		// recovery. Drop it and let this request run for real. (Peers
+		// that waited on the failing attempt still get its response —
+		// they raced the same try — but the next request retries.)
+		if ok && !rec.inFlight && rec.status >= 500 {
+			delete(s.idem.seen, full)
+			ok = false
+		}
 		if ok && rec.inFlight {
 			done := rec.done
 			s.idem.mu.Unlock()
@@ -180,7 +206,14 @@ func (s *Server) idemViaPG(w http.ResponseWriter, r *http.Request, next http.Han
 	if ct == "" {
 		ct = "application/json"
 	}
-	if err := s.pg.CompleteIdemKey(ctx, full, cw.status, cw.buf.String(), ct); err != nil {
+	if cw.status >= 500 {
+		// Platform failure: release the reservation so the client's
+		// retry actually retries instead of replaying the failure for
+		// the whole TTL (same rule as the memory path).
+		if err := s.pg.ReleaseIdemKey(ctx, full); err != nil {
+			log.Printf("idempotency release failed (retries for this key will replay the 5xx until purge): %v", err)
+		}
+	} else if err := s.pg.CompleteIdemKey(ctx, full, cw.status, cw.buf.String(), ct); err != nil {
 		log.Printf("idempotency store failed (replay for this key will 409/miss): %v", err)
 	}
 	for k, vs := range cw.header {

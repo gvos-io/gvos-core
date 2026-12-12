@@ -95,7 +95,7 @@ func (s *Server) handleWebhookDeliveryReplay(w http.ResponseWriter, r *http.Requ
 	}, row.Subject, 0, payload)
 
 	status := "delivered"
-	if attempts >= len(webhook.Backoff) || attempts == 0 {
+	if attempts >= webhook.ScheduleLen() || attempts == 0 {
 		status = "dead"
 	}
 	_ = s.pg.InsertWebhookDelivery(r.Context(), sub.ID, sub.URL, row.Subject, row.Payload, status, "replay", sub.TenantID, attempts)

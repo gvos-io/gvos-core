@@ -13,6 +13,7 @@ import (
 	"context"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,8 +63,29 @@ func TestLoadAccounts(t *testing.T) {
 	if !chain[2].Postpaid {
 		t.Error("tenant root should be postpaid")
 	}
-	if chain[0].Credit != money.MustFromYuan(10) {
-		t.Errorf("user credit = %s, want 10.0000", chain[0].Credit)
+	// The money conversion is checked on an account this test owns. The
+	// demo user's balance is NOT a fixture: the API package's live-DB
+	// tests settle calls on it, against the same database, in a binary
+	// that runs in parallel with this one.
+	fresh, err := pg.CreateAccountWithHA1(ctx, "00000000-0000-0000-0000-000000000001",
+		"00000000-0000-0000-0000-0000000000a2", "load probe", "loadprobe"+time.Now().Format("150405.000000000"),
+		strings.Repeat("0", 32), "demo", false, money.MustFromYuan(12.3456))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc = account.NewStore()
+	if _, err := pg.LoadAccounts(ctx, acc); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := acc.Get(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Credit != money.MustFromYuan(12.3456) {
+		t.Errorf("loaded credit = %s, want 12.3456 (NUMERIC(18,7) -> Amount)", loaded.Credit)
+	}
+	if loaded.ParentID != "00000000-0000-0000-0000-0000000000a2" || !loaded.Enabled {
+		t.Errorf("loaded account lost its parent/enabled: %+v", loaded)
 	}
 }
 

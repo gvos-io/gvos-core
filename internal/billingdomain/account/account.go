@@ -106,6 +106,20 @@ func (s *Store) List() ([]*Account, error) {
 	return out, nil
 }
 
+// HasUsername reports whether an account already authenticates as
+// username (the SIP identity of the registry — one username, one
+// account).
+func (s *Store) HasUsername(username string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, a := range s.accounts {
+		if a.Username == username {
+			return true
+		}
+	}
+	return false
+}
+
 // Chain returns the charging chain from the account up to the tenant
 // root (inclusive), in charge order: end account first, then each
 // ancestor agent, then tenant.
@@ -187,6 +201,65 @@ func (s *Store) AddCredit(id string, delta money.Amount) (money.Amount, error) {
 	}
 	a.Credit = a.Credit.Add(delta)
 	return a.Credit, nil
+}
+
+// TransferCredit moves amt from one balance to another under a single
+// lock: both sides move or neither. It is refused (ErrInsufficientBalance)
+// when from cannot cover amt out of credit it holds — a tenant
+// reallocates credit downward, it never conjures it, and the credit
+// line funds the account's own calls, not its children. Returns the
+// post-movement balances.
+func (s *Store) TransferCredit(fromID, toID string, amt money.Amount) (money.Amount, money.Amount, error) {
+	if amt <= 0 {
+		return 0, 0, fmt.Errorf("transfer amount must be positive")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from, ok := s.accounts[fromID]
+	if !ok {
+		return 0, 0, fmt.Errorf("account %q not found", fromID)
+	}
+	to, ok := s.accounts[toID]
+	if !ok {
+		return 0, 0, fmt.Errorf("account %q not found", toID)
+	}
+	if from.Credit < amt {
+		return 0, 0, fmt.Errorf("%w: %s holds %s, need %s", ErrInsufficientBalance, fromID, from.Credit, amt)
+	}
+	from.Credit = from.Credit.Sub(amt)
+	to.Credit = to.Credit.Add(amt)
+	return from.Credit, to.Credit, nil
+}
+
+// SetCredit replaces one account's balance under the store lock — for
+// paths that copy an authoritative value in (a Redis write-back, a
+// cfg.reload credit mirror). Nothing else on the record is touched, so
+// a concurrent field change is never overwritten by a stale copy.
+func (s *Store) SetCredit(id string, credit money.Amount) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.accounts[id]
+	if !ok {
+		return fmt.Errorf("account %q not found", id)
+	}
+	a.Credit = credit
+	return nil
+}
+
+// Update applies fn to the LIVE record under the store lock and returns
+// the result. Field-level writers (PATCH) must go through it: Get →
+// modify → Put of a whole copy writes every OTHER field back too, so a
+// settle or top-up that lands in between is silently undone.
+func (s *Store) Update(id string, fn func(a *Account)) (*Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.accounts[id]
+	if !ok {
+		return nil, fmt.Errorf("account %q not found", id)
+	}
+	fn(a)
+	cp := *a
+	return &cp, nil
 }
 
 // chainLocked is Chain without re-locking (caller holds s.mu).

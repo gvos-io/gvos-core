@@ -1,6 +1,6 @@
 // uploader.go: the output-directory scanner and the upload/index/emit
 // loop (recording-oss-upgrade-plan §3). One pass per tick: list
-// finished MP3s in the output dir, classify tracks per call, upload
+// finished WAVs in the output dir, classify tracks per call, upload
 // through the Storage backend, index in PG (recordings table, 009),
 // emit gvos.recording.completed, then remove the local artifact
 // (at-least-once: a crash between upload and cleanup re-uploads —
@@ -58,7 +58,7 @@ func (u *Uploader) ScanOnce(ctx context.Context) (int, error) {
 	}
 	n := 0
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".mp3") {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".wav") {
 			continue
 		}
 		uploaded, err := u.processOne(ctx, e.Name())
@@ -100,14 +100,14 @@ func (u *Uploader) processOne(ctx context.Context, name string) (bool, error) {
 	} else {
 		rec.Track = TrackUser
 	}
-	objectKey := ObjectKey(callID, rec.Track, "mp3", st.ModTime().Format(time.RFC3339))
+	objectKey := ObjectKey(callID, rec.Track, "wav", st.ModTime().Format(time.RFC3339))
 
 	locator, err := u.Store.Put(ctx, objectKey, local)
 	if err != nil {
 		return false, fmt.Errorf("upload: %w", err)
 	}
 	if u.PG != nil {
-		if err := u.PG.UpsertRecording(ctx, callID, string(rec.Track), objectKey, locator, "mp3", st.Size()); err != nil {
+		if err := u.PG.UpsertRecording(ctx, callID, string(rec.Track), objectKey, locator, "wav", st.Size()); err != nil {
 			return false, fmt.Errorf("index: %w", err)
 		}
 	}
@@ -121,7 +121,7 @@ func (u *Uploader) processOne(ctx context.Context, name string) (bool, error) {
 		u.Emit(events.SubjectRecordingCompleted, map[string]any{
 			"call_id": callID, "track": rec.Track,
 			"object_key": objectKey, "backend": u.Store.Kind(),
-			"size_bytes": st.Size(), "format": "mp3",
+			"size_bytes": st.Size(), "format": "wav",
 		})
 	}
 	log.Printf("recpipe: uploaded %s (%s track, %d bytes, %s)", name, rec.Track, st.Size(), u.Store.Kind())

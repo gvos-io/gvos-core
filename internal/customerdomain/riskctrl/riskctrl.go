@@ -63,6 +63,8 @@ type Engine struct {
 	mode Mode
 	now  func() time.Time
 	cur  *time.Time // tests: shared clock handle
+	// lastPrune amortizes the full stale-window scan (pruneStaleLocked).
+	lastPrune time.Time
 }
 
 func New() *Engine {
@@ -256,6 +258,7 @@ func (e *Engine) CheckCall(account, dest string, estCost money.Amount) Hit {
 		}
 		e.dayCost[day][account] += estCost
 		e.pruneDaysLocked(now)
+		e.pruneStaleLocked(now)
 		e.mu.Unlock()
 		// Shared day counter: TryAdd already reserved when it succeeded;
 		// otherwise (no cost_day rule, or Redis fail-open) INCRBY here.
@@ -269,18 +272,33 @@ func (e *Engine) CheckCall(account, dest string, estCost money.Amount) Hit {
 }
 
 // SettleCost adjusts the daily accumulation when the actual cost
-// differs from the estimate (call end reconciliation).
+// differs from the estimate (call end reconciliation), against the
+// CURRENT day. Only correct for same-day settlements — callers that
+// can cross midnight (a CDR settle) must use SettleCostOn with the
+// reservation instant.
 func (e *Engine) SettleCost(account string, estCost, actualCost money.Amount) {
+	e.SettleCostOn(account, e.now(), estCost, actualCost)
+}
+
+// SettleCostOn reconciles the day bucket that actually holds the
+// reservation: the one CheckCall charged at reservedAt. A call
+// admitted before midnight and settled after it used to adjust the
+// NEW day — the start day kept the estimate forever (its cap
+// permanently overstated) and the adjustment landed on a day the call
+// never used (silently dropped when that bucket did not exist yet, or
+// negative — free headroom — when it did).
+func (e *Engine) SettleCostOn(account string, reservedAt time.Time, estCost, actualCost money.Amount) {
+	day := dayKey(reservedAt)
 	if e.rr != nil {
-		day := dayKey(e.now())
 		if err := e.rr.CostDaySub(ctx0(), day, account, estCost.Sub(actualCost)); err != nil {
 			warn("cost_day settle", err)
 		}
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	day := dayKey(e.now())
 	if e.dayCost[day] == nil {
+		// Pruned (settled more than a day late) or never reserved
+		// locally — nothing to reconcile.
 		return
 	}
 	e.dayCost[day][account] += actualCost - estCost
@@ -341,6 +359,7 @@ func (e *Engine) CheckReg(user string) Hit {
 	// Registration storms count regardless of the hit outcome (the
 	// next registration sees the accumulated window).
 	e.regs[user] = append(e.regs[user], now.Unix())
+	e.pruneStaleLocked(now)
 	return hit
 }
 
@@ -377,6 +396,40 @@ func (e *Engine) pruneDaysLocked(now time.Time) {
 			delete(e.dayCost, day)
 		}
 	}
+}
+
+// pruneStaleLocked drops freq-window entries whose timestamps are all
+// outside the trailing minute. Per-account pruning only runs when
+// THAT account is checked again, so one-hit accounts (a churn of
+// short-lived SIP users, a scan of fake registrations) pinned their
+// slice for the process lifetime. Amortized: at most one full scan
+// per minute — the maps are walked under e.mu and must not turn the
+// hot path back into O(accounts) per call. Caller holds e.mu.
+func (e *Engine) pruneStaleLocked(now time.Time) {
+	if !e.lastPrune.IsZero() && now.Sub(e.lastPrune) < time.Minute {
+		return
+	}
+	e.lastPrune = now
+	cutoff := now.Unix() - 60
+	for id, ts := range e.calls {
+		if !hasRecent(ts, cutoff) {
+			delete(e.calls, id)
+		}
+	}
+	for user, ts := range e.regs {
+		if !hasRecent(ts, cutoff) {
+			delete(e.regs, user)
+		}
+	}
+}
+
+func hasRecent(ts []int64, cutoff int64) bool {
+	for _, t := range ts {
+		if t >= cutoff {
+			return true
+		}
+	}
+	return false
 }
 
 // Counters returns the live counter state (monitoring).

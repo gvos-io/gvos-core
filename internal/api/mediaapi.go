@@ -117,8 +117,12 @@ func (s *Server) runMediaLoop(conn net.Conn, reader *bufio.Reader, callID string
 
 	// Fan-out pump: chunks from both directions push to the socket.
 	// ready gates the caller until the pump is subscribed so no early
-	// chunks race the subscription.
+	// chunks race the subscription. done MUST be closed on every exit
+	// path: without it the pump goroutine blocks in its select forever
+	// after the reader loop returns — one leaked goroutine (and two
+	// leaked stream subscriptions) per disconnected media client.
 	done := make(chan struct{})
+	defer close(done)
 	ready := make(chan struct{})
 	go s.mediaPump(conn, stream, done, ready)
 	select {

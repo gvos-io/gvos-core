@@ -11,9 +11,10 @@ func TestParseOutputName(t *testing.T) {
 		call string
 		ok   bool
 	}{
-		{"1-1%40172.22.0.9-eadce8fa0994b150.mp3", "1-1@172.22.0.9", true},
-		{"manual-poc-9-e49ddab98320ab75.mp3", "manual-poc-9", true},
-		{"callid-mix.mp3", "callid", true},
+		{"1-1%40172.22.0.9-eadce8fa0994b150.wav", "1-1@172.22.0.9", true},
+		{"manual-poc-9-e49ddab98320ab75.wav", "manual-poc-9", true},
+		{"callid-mix.wav", "callid", true},
+		{"callid-mix.mp3", "", false},
 		{"nope.txt", "", false},
 		{"noextension", "", false},
 	}
@@ -38,8 +39,8 @@ func TestParseMetaExtractsPCAP(t *testing.T) {
 
 func TestClassifyTrackOrder(t *testing.T) {
 	seen := map[string]int{}
-	r1 := Recording{CallID: "c1", LocalPath: "a.mp3"}
-	r2 := Recording{CallID: "c1", LocalPath: "b.mp3"}
+	r1 := Recording{CallID: "c1", LocalPath: "a.wav"}
+	r2 := Recording{CallID: "c1", LocalPath: "b.wav"}
 	if ClassifyTrack(r1, seen) != TrackAgent {
 		t.Error("first file must be agent")
 	}
@@ -52,21 +53,21 @@ func TestClassifyTrackOrder(t *testing.T) {
 }
 
 func TestObjectKey(t *testing.T) {
-	k := ObjectKey("call-1", TrackAgent, "mp3", "2026-11-20T15:00:00Z")
-	if k != "recordings/2026-11/call-1/agent.mp3" {
+	k := ObjectKey("call-1", TrackAgent, "wav", "2026-11-20T15:00:00Z")
+	if k != "recordings/2026-11/call-1/agent.wav" {
 		t.Errorf("key = %q", k)
 	}
 }
 
 func TestLocalPathJoinTraversal(t *testing.T) {
-	if _, err := LocalPathJoin("/out", "../../etc/passwd", "mp3"); err == nil {
+	if _, err := LocalPathJoin("/out", "../../etc/passwd", "wav"); err == nil {
 		t.Error("traversal must be rejected")
 	}
-	if _, err := LocalPathJoin("/out", "/abs/path", "mp3"); err == nil {
+	if _, err := LocalPathJoin("/out", "/abs/path", "wav"); err == nil {
 		t.Error("absolute call-id must be rejected")
 	}
-	p, err := LocalPathJoin("/out", "call-1", "mp3")
-	want := filepath.Join("/out", "call-1-mp3")
+	p, err := LocalPathJoin("/out", "call-1", "wav")
+	want := filepath.Join("/out", "call-1-wav")
 	if err != nil || p != want {
 		t.Errorf("join = %q err=%v, want %q", p, err, want)
 	}

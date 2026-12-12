@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 func newTestClient(t *testing.T) *Client {
@@ -80,4 +81,52 @@ func TestAcquireSingleRunner(t *testing.T) {
 	// After expiry it frees (miniredis fast-forward).
 	mr := miniredis.RunT(t)
 	_ = mr // (real TTL tested via FastForward on the live server below)
+}
+
+// TestClosedHandleFailsInsteadOfPanicking: Close used to nil the
+// handle, so the next command from ANY caller — a balance read, an
+// admission heartbeat, a background loop that outlives the authority —
+// was a nil-pointer panic. In a goroutine that is the whole process.
+func TestClosedHandleFailsInsteadOfPanicking(t *testing.T) {
+	c := newTestClient(t)
+	ctx := context.Background()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := c.Raw()
+	if raw == nil {
+		t.Fatal("Raw() is nil after Close: the next command is a nil-pointer panic")
+	}
+	mustFail := func(what string, fn func() error) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("%s panicked on a closed handle: %v", what, r)
+			}
+		}()
+		if err := fn(); err == nil {
+			t.Errorf("%s succeeded on a closed handle", what)
+		}
+	}
+	mustFail("Ping", func() error { return raw.Ping(ctx).Err() })
+	mustFail("Get", func() error { return raw.Get(ctx, "k").Err() })
+	mustFail("SetNX", func() error { return raw.SetNX(ctx, "k", "1", 0).Err() })
+	mustFail("Del", func() error { return raw.Del(ctx, "k").Err() })
+	mustFail("ZAddArgs", func() error {
+		return raw.ZAddArgs(ctx, "z", redis.ZAddArgs{NX: true, Members: []redis.Z{{Score: 1, Member: "m"}}}).Err()
+	})
+	mustFail("Pipeline.Exec", func() error {
+		pipe := raw.Pipeline()
+		pipe.ZAddArgs(ctx, "z", redis.ZAddArgs{XX: true, Members: []redis.Z{{Score: 1, Member: "m"}}})
+		_, err := pipe.Exec(ctx)
+		return err
+	})
+	mustFail("Script", func() error {
+		_, err := NewScript("return 1").Run(ctx, c, nil)
+		return err
+	})
+	mustFail("Acquire", func() error {
+		_, err := c.Acquire(ctx, "lock:t", time.Second)
+		return err
+	})
 }

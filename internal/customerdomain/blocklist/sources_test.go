@@ -29,7 +29,7 @@ func TestRefreshAllMultiSource(t *testing.T) {
 	l.Add(Entry{Kind: "black", Scope: "dest", Pattern: "99999", Source: "api"})
 
 	feeds := ParseFeedSpec("fraud@" + srv.URL)
-	n := RefreshAll(context.Background(), l, feeds, l.Snapshot(), 10*time.Minute)
+	n := RefreshAll(context.Background(), l, feeds, 10*time.Minute)
 	if n != 3 { // 8613, 17000 dynamic (white line too: it IS dynamic)
 		t.Logf("dynamic = %d", n)
 	}

@@ -66,11 +66,17 @@ func TestIdempotencyNamespacedByRoute(t *testing.T) {
 		t.Fatalf("route 2 replayed a foreign response: err=%v body=%s", err, rec2.Body.String())
 	}
 
-	// Route 1 again, same client key: verbatim replay of the FIRST
-	// response (X-Idempotent-Replay, same key material — retries must
-	// not mint a second credential).
+	// Route 1 again, same client key FROM THE SAME CREDENTIAL: verbatim
+	// replay of the FIRST response (X-Idempotent-Replay, same key
+	// material — retries must not mint a second credential). The
+	// registry is scoped to the caller (idemCaller): a DIFFERENT
+	// credential presenting the same client key is a different
+	// operation and never sees this response — that isolation is what
+	// stops cross-tenant replay (idempotency_isolation_test.go).
+	idemBearer = "dev-admin-token"
 	rec3 := httptest.NewRecorder()
 	h.ServeHTTP(rec3, idemReq(t, "POST", "/v1/admin/keys", map[string]any{"role": "operator"}, key))
+	idemBearer = first.Key
 	if rec3.Code != 201 || rec3.Header().Get("X-Idempotent-Replay") != "true" {
 		t.Fatalf("replay = %d replay-header=%q", rec3.Code, rec3.Header().Get("X-Idempotent-Replay"))
 	}

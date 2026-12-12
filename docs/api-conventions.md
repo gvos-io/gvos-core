@@ -118,12 +118,19 @@ cursor 式:`?cursor=&limit=`(默认 50,上限 500),响应带 `next_cursor`(空=�
 - **seq 每订阅单调递增**：跳号 = 有事件丢失（客户用 CDR API 对账）；重投**同 seq**（at-least-once）——消费方必须按 `(tenant, event, seq)` 幂等。
 
 ### 事件枚举（封闭）
-| event | data 投影 |
-|---|---|
-| `cdr.completed` | CDRCompletedData（call_id/account/dest/时间三件套/duration/billed/cost 小数字符串/release/sip_code/pdd/recorded） |
-| `call.teardown` | CallTeardownData（call_id/reason: balance-exhausted\|zombie-timeout\|admin） |
 
-新事件类型 = 新键（加法，允许但进 changelog）；已知事件的新成员字段同上。
+权威来源：`internal/webhook/contract.go` 的 `ContractSubjects()`——OpenAPI 规范与本文档的枚举均从它派生，**禁止手工维护副本**。
+
+| event | data 投影 | 说明 |
+|---|---|---|
+| `cdr.completed` | CDRCompletedData（call_id/account/dest/时间三件套/duration/billed/cost 小数字符串/release/sip_code/pdd/recorded） | 通话结束结算 |
+| `call.teardown` | CallTeardownData（call_id/reason: balance-exhausted\|zombie-timeout\|admin） | 强制拆线 |
+| `account.low_balance` | AccountLowBalanceData（account_id/balance/threshold/currency） | 余额跌破门槛（每小时最多一次） |
+| `risk.blocked` | RiskBlockedData（account_id/username/dest/rule_id/reason） | 风控告警拦截 |
+| `package.exhausted` | PackageExhaustedData（account_id/package_id/free_minutes） | 套餐免费额度耗尽 |
+| `call.state` | CallStateData（call_id/state/reason/caller/callee/to_agent） | 外呼生命周期状态变更（M11 F1） |
+
+新事件类型 = 新键（加法，允许但进 changelog）；已知事件的新成员字段同上。枚举变更需同步更新 `ContractSubjects()` 并重跑 `TestWebhookEventEnumMatchesContract`。
 
 ### 签名与重放
 `X-GVOS-Signature: t=<unix>,v1=<hex(hmac-sha256(secret, t + "." + body))>`，重放窗口 5 分钟（`Verify` maxSkew）；`X-GVOS-Event` / `X-GVOS-Version` 头伴随。签名覆盖**信封完整字节**。

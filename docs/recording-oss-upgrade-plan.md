@@ -1,8 +1,10 @@
-# 后期改进方案：录音 WAV/MP3 化 + OSS 归档 + 坐席/用户分轨
+# 后期改进方案：录音 WAV 化 + OSS 归档 + 坐席/用户分轨
 
-**状态**：部分交付（2026-11-23 修订）  
-**日期**：2026-11-19（初稿）/ 2026-11-23（进度刷新）  
-**范围**：录音链路从「pcap 落本地卷」升级为「rtpengine-recording 转码 WAV/MP3 → Go uploader 上传 OSS → presigned URL 下载/调听」，支持坐席/用户分轨。
+**状态**：部分交付（2026-12-02 修订：前期只出 WAV，去掉 MP3）  
+**日期**：2026-11-19（初稿）/ 2026-11-23（进度刷新）/ 2026-12-02（格式收成 WAV）  
+**范围**：录音链路从「pcap 落本地卷」升级为「rtpengine-recording 转码 WAV → Go uploader 上传 OSS → presigned URL 下载/调听」，支持坐席/用户分轨。
+
+**格式裁决（2026-12-02）**：前期只保留 PCM WAV。`--output-format=wav`，uploader 只收 `.wav`，调听 `Content-Type: audio/wav`。MP3 码率、lame 和双格式文件名不再进入流水线。下文调研里出现的 MP3 能力是当时的包能力记录，不是当前出口。
 
 ### 完成度快照（2026-11-23）
 
@@ -28,7 +30,7 @@
 
 目标形态：
 
-1. 录音产物为 **WAV 或 MP3**（浏览器/iOS/Android 直接可播，ASR 可直接转写）。
+1. 录音产物为 **WAV**（浏览器可播，ASR 可转写；前期不做 MP3）。
 2. 通话结束自动 **上传 OSS**，本地零积压。
 3. **坐席、用户分轨**：每通电话产出两个独立音频文件（各说各话分开），可分别调听。
 4. CDR/查询闭环：`GET /v1/recording/{call_id}?track=agent|user` → presigned URL → 前端 `<audio>` 播放。
@@ -46,7 +48,7 @@ rtpengine 守护进程（媒体面，已有）
    ↓
 rtpengine-recording 守护进程（解码面）★ 新增
    --spool-dir /spool（inotify 监听）≠ --output-dir /output
-   产出: WAV / MP3 成品文件
+   产出: WAV 成品文件
    ↓
 Go uploader（gv-core worker，新增）→ OSS + PG 索引 + NATS 事件
 ```
@@ -83,11 +85,11 @@ Go uploader（gv-core worker，新增）→ OSS + PG 索引 + NATS 事件
 
 | 方案 | 取舍 |
 |---|---|
-| **A. `--output-single` 按 SSRC 分文件（选定）** | 零开发量拿到 agent/user 两个 MP3；uploader 解析归属后改名归档。业务上「分别调听」最直接 |
+| **A. `--output-single` 按 SSRC 分文件（选定）** | 零开发量拿到 agent/user 两个 WAV；uploader 解析归属后改名归档。业务上「分别调听」最直接 |
 | B. `--mix-method=channels` 立体声 | 单文件好管理，但播放时两声道同放，「分离调听」体验差；留为质检场景可选项 |
 | C. Kamailio 传 per-leg label（`%l`） | Kamailio 6.0.1 rtpengine 模块无 label flag，走不通（已排除） |
 
-配置建议：`--output-single` 开、`--output-mixed` 关（混合轨按需再开）；`--output-format=mp3 --mp3-bitrate=64000`（≈0.5MB/分钟·单声道，全端兼容）；WAV（16kHz/16bit ≈2MB/分钟）仅在需无损转写时按需切换 `--output-format=wav`。
+配置（2026-12-02）：`--output-single` 开、`--output-mixed` 关；`--output-format=wav`。PCM WAV 16kHz/16bit 约 2MB/分钟·单声道，按这个口径估桶。不配 MP3。
 
 ### 2.2 OSS 上传：Go uploader（唯一可行）
 
@@ -103,16 +105,16 @@ DUX 侧不改 `--recording-method`；uploader 挂进现有 NATS worker 体系（
 ### 2.3 下载/调听：presigned URL
 
 - `GET /v1/recording/{call_id}?track=agent|user` → gv-core 鉴权（admin token / 坐席权限）→ 返回 **OSS presigned URL**（300s 有效）→ 前端 `<audio src>` 直接播。
-- 音频流量不过 gv-core，core 只做鉴权和签名；MP3 是浏览器/iOS/Android 全兼容格式，调听零插件。
+- 音频流量不过 gv-core，core 只做鉴权和签名；WAV 浏览器可直接播，调听零插件。
 
 ## 3. 端到端目标链路
 
 ```
-rtpengine-recording → /output/<call_id>-<ssrc>.mp3（每 SSRC 一个）
+rtpengine-recording → /output/<call_id>-<ssrc>.wav（每 SSRC 一个）
   ↓ inotify/完成检测
 recorder-uploader（gv-core worker 或独立容器）
   解析 DUX metadata → 判 agent/user 腿 → 归一化命名
-  → OSS: recordings/{yyyy-mm}/{call_id}/agent.mp3 / user.mp3
+  → OSS: recordings/{yyyy-mm}/{call_id}/agent.wav / user.wav
   → PG recording 表: (call_id, agent_key, user_key, format, duration, size, status, uploaded_at)
   → NATS gvos.recording.uploaded
   → 上传成功删本地 → 失败进重试（at-least-once，幂等键=OSS object key）
@@ -123,17 +125,17 @@ CDR 侧：recorded 列已有；UI ● 徽标 → 可点链接（播放器/下载
 
 | Phase | 内容 | 上线判定 |
 |---|---|---|
-| R0 POC（半天） | compose 加 rtpengine-recording 容器（bookworm 包），喂现有 spool 的 3 个 DUX pcap，产出 MP3；确认分轨文件数与归属判定可行 | ✅ **已执行（2026-11-19/20）**：录音链路全通（SIP 呼叫→bill-lock ok→recording ON→dispatching）；DUX spool 产出机制实证（662KB 双流 pcap + 闭合 metadata，双向 RTP 注入）；daemon 容器化可行（bookworm 10.5.3.5 完整依赖链）。**遗留一项**：daemon 消费 spool 报 "Unterminated content length"（其对 metadata 中 pcap section 的 content-length 声明依赖流的优雅关闭，手动 delete/超时路径缺失该声明）——两条出路：①对比官方 ngcp 镜像的行为；②验证批次在真实双端媒体下复验。**转码本身由 daemon 内部 ffmpeg 完成，DUX 解码为 daemon 专有能力（标准 ffmpeg 无法直读 DUX——已实测）** |
+| R0 POC（半天） | compose 加 rtpengine-recording 容器（bookworm 包），喂现有 spool 的 3 个 DUX pcap，产出 WAV；确认分轨文件数与归属判定可行 | ✅ **已执行（2026-11-19/20）**：录音链路全通（SIP 呼叫→bill-lock ok→recording ON→dispatching）；DUX spool 产出机制实证（662KB 双流 pcap + 闭合 metadata，双向 RTP 注入）；daemon 容器化可行（bookworm 10.5.3.5 完整依赖链）。**遗留一项**：daemon 消费 spool 报 "Unterminated content length"（其对 metadata 中 pcap section 的 content-length 声明依赖流的优雅关闭，手动 delete/超时路径缺失该声明）——两条出路：①对比官方 ngcp 镜像的行为；②验证批次在真实双端媒体下复验。**转码本身由 daemon 内部 ffmpeg 完成，DUX 解码为 daemon 专有能力（标准 ffmpeg 无法直读 DUX——已实测）** |
 | R1 | recording daemon 常驻化：Dockerfile + compose/Helm 适配（spool/output 双卷、目录权限）；`kamailio.cfg` 录音触发不变 | 冒烟通话后 output 自动出现成品文件 |
 | R2 | Go uploader：OSS 客户端、DUX metadata 解析、agent/user 归属、PG `recording` 表迁移、NATS 事件、失败重试、本地清理 | 落一通电话，OSS 出现 agent/user 两文件，表里两行 |
 | R3 | 下载/调听：`GET /v1/recording/{call_id}` presigned URL 端点 + 权限；UI 徽标变可点播放器 | UI 里点开即播，track 可切 |
-| R4 | 保留期/成本：OSS lifecycle 规则（对齐 CDR 分区保留期）；磁盘预算重写（MP3 ≈0.5MB/分钟 vs pcap ≈100KB/分钟）；Helm/compose-ha 录音链路补齐（目前 HA/K8s 形态**缺失**） | ops 手册更新；HA 形态录音可用 |
+| R4 | 保留期/成本：OSS lifecycle 规则（对齐 CDR 分区保留期）；磁盘预算按 WAV（≈2MB/分钟 vs pcap ≈100KB/分钟）；Helm/compose-ha 录音链路补齐（目前 HA/K8s 形态**缺失**） | ops 手册更新；HA 形态录音可用 |
 
 注：compose-ha.yml 当前无 rtpengine 服务、Helm kamailio 模板无录音配置——**HA/K8s 形态录音链路本就缺失**，R4 一并补齐。
 
 ## 5. 风险与代价
 
-- **容量口径变化**：MP3 64kbps ≈0.5MB/分钟·单声道，比 pcap（≈100KB/分钟）**大 5 倍**——转码换格式的代价，换回可调听+ASR 可用；磁盘与 OSS 存储预算按新口径重测。
+- **容量口径变化**：PCM WAV ≈2MB/分钟·单声道，比 pcap（≈100KB/分钟）大约一个数量级——换回可调听+ASR 可用；磁盘与 OSS 存储预算按 WAV 口径重测。前期不做 MP3。
 - **rtpengine-recording 依赖**：bookworm 包自带 FFmpeg/libmp3lame 依赖链，镜像体积增加（估 +150-200MB）。
 - **DUX 格式无官方规范文档**：tag 槽位语义靠上游源码+实测（POC R0 已覆盖现有 spool 样本；upstream 格式随版本演进需锁包版本）。
 - **通话中挂 OOM/转码堆积**：recording daemon 转码失败会导致 output 目录积压（它不清理失败的输入）——uploader 需处理「孤儿 DUX」（超时未产出成品的 call-id 产生告警事件）。

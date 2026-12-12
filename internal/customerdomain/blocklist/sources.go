@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,20 +39,36 @@ func ParseFeedSpec(spec string) []Feed {
 	return out
 }
 
+// feedFetchTimeout bounds ONE feed fetch. A server that accepts the
+// connection and never answers used to park the single refresh loop
+// for good (the default client has no timeout) and starve every other
+// feed. A var so tests can shorten it.
+var feedFetchTimeout = 15 * time.Second
+
+// feedClient is shared so consecutive fetches reuse connections; the
+// per-request context deadline is the effective bound.
+var feedClient = &http.Client{Timeout: time.Minute}
+
 // fetchFeed pulls one feed's prefix lines (HTTP GET; a feed that
 // serves anything else just yields nothing — fail-open by design:
 // a dead fraud feed must never take the platform down).
 func fetchFeed(ctx context.Context, f Feed, ttl time.Duration) []Entry {
+	ctx, cancel := context.WithTimeout(ctx, feedFetchTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", f.URL, nil)
 	if err != nil {
 		return nil
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := feedClient.Do(req)
 	if err != nil {
 		log.Printf("blocklist feed %s: %v (skipped this round)", f.Tag, err)
 		return nil
 	}
-	defer resp.Body.Close()
+	// Drain (bounded) so the keep-alive connection is reused.
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil || resp.StatusCode != 200 {
 		log.Printf("blocklist feed %s: status %d (skipped)", f.Tag, resp.StatusCode)
@@ -83,31 +100,40 @@ func fetchFeed(ctx context.Context, f Feed, ttl time.Duration) []Entry {
 	return out
 }
 
-// RefreshAll fetches every feed and Reloads the list with the union
-// of dynamic entries (feeds) plus the static set the API owns. The
-// static entries survive because Reload receives them explicitly.
-func RefreshAll(ctx context.Context, l *List, feeds []Feed, static []Entry, ttl time.Duration) (dynamic int) {
-	var all []Entry
-	all = append(all, static...)
-	for _, f := range feeds {
-		entries := fetchFeed(ctx, f, ttl)
-		for _, e := range entries {
-			e.Source = f.Tag
-			all = append(all, e)
-		}
+// RefreshAll fetches every feed and swaps the fresh dynamic entries in
+// for the previous ones. The API-owned (permanent) set is untouched:
+// ReloadDynamic keeps it under the list lock. The loop used to hand
+// Reload one Snapshot() captured at start — a rule added through the
+// API stopped being enforced at the next refresh and a removed one
+// came back.
+func RefreshAll(ctx context.Context, l *List, feeds []Feed, ttl time.Duration) (dynamic int) {
+	// Feeds are fetched concurrently: one pass costs at most one
+	// feedFetchTimeout, not one per (possibly stalling) feed.
+	fetched := make([][]Entry, len(feeds))
+	var wg sync.WaitGroup
+	for i, f := range feeds {
+		wg.Add(1)
+		go func(i int, f Feed) {
+			defer wg.Done()
+			fetched[i] = fetchFeed(ctx, f, ttl)
+		}(i, f)
 	}
-	l.Reload(all)
-	for _, e := range all {
-		if e.Source != "" && e.Source != "api" && e.Source != "static" {
-			dynamic++
-		}
+	wg.Wait()
+	var fresh []Entry
+	for _, entries := range fetched {
+		fresh = append(fresh, entries...)
 	}
-	return dynamic
+	l.ReloadDynamic(fresh)
+	return len(fresh)
 }
 
-// RunFeedLoop re-fetches on a ticker until ctx ends (the api layer
-// starts it when GVOS_BLOCKLIST_SOURCES is set).
-func RunFeedLoop(ctx context.Context, l *List, feeds []Feed, static []Entry, interval, ttl time.Duration) (stop func()) {
+// RunFeedLoop re-fetches on a ticker until the parent ctx ends or the
+// returned stop runs (the api layer starts it when a feed spec is set).
+// stop cancels the loop's own context and waits for it to exit — it
+// returns even when the parent context is never cancelled, and it is
+// safe to call more than once.
+func RunFeedLoop(ctx context.Context, l *List, feeds []Feed, interval, ttl time.Duration) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
 	t := time.NewTicker(interval)
 	done := make(chan struct{})
 	go func() {
@@ -117,14 +143,21 @@ func RunFeedLoop(ctx context.Context, l *List, feeds []Feed, static []Entry, int
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				n := RefreshAll(ctx, l, feeds, static, ttl)
+				n := RefreshAll(ctx, l, feeds, ttl)
 				if n > 0 {
 					log.Printf("blocklist feeds refreshed: %d dynamic entries", n)
 				}
 			}
 		}
 	}()
-	return func() { t.Stop(); <-done }
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			t.Stop()
+			<-done
+		})
+	}
 }
 
 // SourceStats counts entries per source (observability).

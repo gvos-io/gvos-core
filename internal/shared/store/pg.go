@@ -534,11 +534,22 @@ func (p *PG) UpsertNumberList(ctx context.Context, e blocklist.Entry) error {
 // RemoveNumberList deletes matching screening rules (admin remove
 // path); returns how many rows went away.
 func (p *PG) RemoveNumberList(ctx context.Context, tenant, kind, scope, pattern string) (int, error) {
+	// tenant_id is uuid: "" scopes to the global (NULL) rows, a
+	// canonical uuid to that tenant, and anything else can never
+	// match — the old ::text comparison just returned 0 for it.
+	if tenant != "" && !isUUIDText(tenant) {
+		return 0, nil
+	}
+	tenantCond := "tenant_id IS NULL"
+	args := []any{kind, scope, pattern}
+	if tenant != "" {
+		args = append(args, tenant)
+		tenantCond = fmt.Sprintf("tenant_id = $%d::uuid", len(args))
+	}
 	tag, err := p.pool.Exec(ctx, `
         DELETE FROM number_lists
-        WHERE ((tenant_id::text = $1) OR ($1 = '' AND tenant_id IS NULL))
-          AND kind = $2 AND scope = $3 AND pattern = $4`,
-		tenant, kind, scope, pattern)
+        WHERE `+tenantCond+`
+          AND kind = $1 AND scope = $2 AND pattern = $3`, args...)
 	if err != nil {
 		return 0, fmt.Errorf("delete number_lists: %w", err)
 	}
@@ -638,13 +649,31 @@ type DailyReportRow struct {
 
 // QueryDaily reads rolled-up rows ordered by day.
 func (p *PG) QueryDaily(ctx context.Context, day, accountID string) ([]DailyReportRow, error) {
+	// Optional filters assembled in Go: the uuid parameter is only
+	// bound when present, so the PK index stays usable (the old
+	// "($2 = '' OR account_id::text = $2)" shape could not use it).
+	if accountID != "" && !isUUIDText(accountID) {
+		return nil, nil // cannot match a uuid column
+	}
+	args := []any{}
+	conds := []string{}
+	if day != "" {
+		args = append(args, day)
+		conds = append(conds, fmt.Sprintf("day = $%d::date", len(args)))
+	}
+	if accountID != "" {
+		args = append(args, accountID)
+		conds = append(conds, fmt.Sprintf("account_id = $%d::uuid", len(args)))
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
 	rows, err := p.pool.Query(ctx, `
         SELECT day::text, account_id::text, calls, answered, duration, billed_secs, cost
-        FROM usage_daily
-        WHERE ($1 = '' OR day = $1::date)
-          AND ($2 = '' OR account_id::text = $2)
+        FROM usage_daily`+where+`
         ORDER BY day DESC, cost DESC
-        LIMIT 500`, day, accountID)
+        LIMIT 500`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query daily: %w", err)
 	}

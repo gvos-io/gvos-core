@@ -182,6 +182,18 @@ func (s *Stream) Subscribe(dir Direction, sub Subscriber) func() {
 	}
 }
 
+// Subscribers reports the live subscriber count for one direction
+// (monitoring and leak tests: a connection that ended must take its
+// subscriptions with it).
+func (s *Stream) Subscribers(dir Direction) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if dir == Uplink {
+		return len(s.upSubs)
+	}
+	return len(s.downSubs)
+}
+
 // Push feeds a chunk from the telephony side into one direction and
 // fans it out to that direction's subscribers. Uplink chunks go to
 // uplink subscribers (ASR), downlink to downlink (TTS consumers that

@@ -19,6 +19,7 @@ import (
 
 	"github.com/gvos-io/gvos-core/internal/billingdomain/account"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/billing"
+	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
 	"github.com/gvos-io/gvos-core/internal/shared/events"
 	"github.com/gvos-io/gvos-core/internal/shared/store"
 	"github.com/gvos-io/gvos-core/internal/webhook"
@@ -38,6 +39,35 @@ const (
 // POST for the same pair inside it is rejected (idempotency keys are
 // the sanctioned retry path).
 const origDedupWindow = 5 * time.Second
+
+// origDedupReserve takes the anti-storm slot for a pair; false when
+// another request holds it. The map is pruned at most once per window:
+// it used to keep every pair ever dialled for the life of the process —
+// one entry per distinct (caller, callee), never dropped.
+func (s *Server) origDedupReserve(key string, now time.Time) bool {
+	s.origMu.Lock()
+	defer s.origMu.Unlock()
+	if now.Sub(s.origDedupSwept) >= origDedupWindow {
+		s.origDedupSwept = now
+		for k, at := range s.origDedup {
+			if now.Sub(at) >= origDedupWindow {
+				delete(s.origDedup, k)
+			}
+		}
+	}
+	if at, seen := s.origDedup[key]; seen && now.Sub(at) < origDedupWindow {
+		return false
+	}
+	s.origDedup[key] = now
+	return true
+}
+
+// origDedupRelease frees the slot of a request that did not dial.
+func (s *Server) origDedupRelease(key string) {
+	s.origMu.Lock()
+	delete(s.origDedup, key)
+	s.origMu.Unlock()
+}
 
 // trackOrigination indexes live originated calls by their event
 // call_id (= the resource id) so the signaling hooks can find them
@@ -151,14 +181,18 @@ func (s *Server) handleCallCreate(w http.ResponseWriter, r *http.Request) {
 
 	// Anti-storm: same (caller,callee) pair inside the window → reject.
 	dedupKey := req.Caller + "|" + req.Callee + req.ToAgent
-	s.origMu.Lock()
-	if at, seen := s.origDedup[dedupKey]; seen && time.Since(at) < origDedupWindow {
-		s.origMu.Unlock()
+	if !s.origDedupReserve(dedupKey, time.Now()) {
 		httpErrorC(w, 409, "DUP_ORIGINATION", "same caller/callee pair dialed within "+origDedupWindow.String()+" — retry after it passes or use Idempotency-Key")
 		return
 	}
-	s.origDedup[dedupKey] = time.Now()
-	s.origMu.Unlock()
+	// Anything refused below dialled nothing, and must not hold the pair:
+	// the retry right after an admin lifted a rule used to answer 409.
+	dialled := false
+	defer func() {
+		if !dialled {
+			s.origDedupRelease(dedupKey)
+		}
+	}()
 
 	// Admission (the real billing lock rides /v1/call/start when the
 	// UAC's INVITE lands): blacklist both dialed parties, rate
@@ -181,24 +215,53 @@ func (s *Server) handleCallCreate(w http.ResponseWriter, r *http.Request) {
 		rates = tbl
 	}
 	s.cfgMu.RUnlock()
-	entry := rates.Lookup(req.Caller, int(now.Weekday()), now.Hour()*60+now.Minute())
+	// Every party the dialler will INVITE must be rateable. Leg A is the
+	// CALLER number — /v1/call/start answers 404 for an unratable
+	// destination, so a precheck that only looked at the callee accepted
+	// an origination doomed to fail on its first INVITE. Leg B is the
+	// callee, or the agent.
+	// Risk follows leg B (callee / agent), not the caller CLI. The real
+	// lock is /v1/call/start when the INVITE lands; this CheckCall is a
+	// precheck and is released below so it does not sit on the daily cap
+	// until that INVITE settles.
+	rateDest := req.Callee
+	if rateDest == "" {
+		rateDest = req.ToAgent
+	}
+	weekday, minute := int(now.Weekday()), now.Hour()*60+now.Minute()
+	if rates.Lookup(req.Caller, weekday, minute) == nil {
+		httpErrorC(w, 404, "NOT_FOUND", "no rate for caller "+req.Caller)
+		return
+	}
+	entry := rates.Lookup(rateDest, weekday, minute)
 	if entry == nil {
-		httpErrorC(w, 404, "NOT_FOUND", "no rate for destination "+req.Caller)
+		httpErrorC(w, 404, "NOT_FOUND", "no rate for destination "+rateDest)
 		return
 	}
 	estCost := (&billing.Charger{}).EstimatedCost(entry, 60)
-	if h := s.risk.CheckCall(acc.ID, req.Caller, estCost); h.Blocked {
+	if h := s.risk.CheckCall(acc.ID, rateDest, estCost); h.Blocked {
 		s.emit(events.SubjectRiskBlocked, map[string]string{
-			"account_id": acc.ID, "dest": req.Caller, "rule_id": h.RuleID, "reason": h.Reason,
+			"account_id": acc.ID, "dest": rateDest, "rule_id": h.RuleID, "reason": h.Reason,
 		})
-		s.publishRiskBlocked(acc.ID, acc.Username, req.Caller, h.RuleID, h.Reason)
+		s.publishRiskBlocked(acc.ID, acc.Username, rateDest, h.RuleID, h.Reason)
 		httpErrorC(w, 403, "FORBIDDEN", "risk-blocked ["+h.RuleID+"]: "+h.Reason)
 		return
 	}
-	bal, balErr := account.Balance(s.store, acc.ID)
-	if balErr != nil {
-		httpError(w, 500, balErr.Error())
-		return
+	defer s.risk.SettleCostOn(acc.ID, now, estCost, 0)
+	var bal money.Amount
+	var balErr error
+	if s.bal != nil {
+		bal, balErr = s.bal.Get(r.Context(), acc.ID)
+		if balErr != nil {
+			httpErrorC(w, 503, "AUTHORITY_UNAVAILABLE", "billing authority unavailable, retry shortly")
+			return
+		}
+	} else {
+		bal, balErr = account.Balance(s.store, acc.ID)
+		if balErr != nil {
+			httpError(w, 500, balErr.Error())
+			return
+		}
 	}
 	if !acc.Postpaid && bal < estCost {
 		httpErrorC(w, 403, "INSUFFICIENT_CREDIT", "balance "+bal.String()+" below the 60s estimate "+estCost.String())
@@ -234,6 +297,7 @@ func (s *Server) handleCallCreate(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "create", "call", row.ID, nil, map[string]any{
 		"caller": req.Caller, "callee": req.Callee, "to_agent": req.ToAgent, "account": acc.ID,
 	})
+	dialled = true
 	writeJSON(w, http.StatusAccepted, map[string]any{"call_id": row.ID, "state": row.State})
 }
 
@@ -322,7 +386,17 @@ func (s *Server) handleCallCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if row.State == origAnswered {
+		// Bridged: the legs come down through the normal teardown path.
 		s.emit(events.SubjectCallTeardown, map[string]string{"call_id": row.ID, "reason": "admin"})
+	} else {
+		// Still ringing: nothing is established, so teardown has nothing
+		// to bring down — only an instruction stops the dialler. Without
+		// it a cancelled call kept ringing, and was bridged and billed
+		// if the caller picked up, under a row that already read
+		// "cancelled".
+		s.emit(events.SubjectCallOriginate, map[string]any{
+			"op": "cancel", "call_id": row.ID, "account_id": row.AccountID,
+		})
 	}
 	s.advanceOrigination(row.ID, origCancelled, "cancelled by request")
 	writeJSON(w, 200, map[string]any{"cancelled": row.ID})

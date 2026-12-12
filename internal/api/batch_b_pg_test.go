@@ -74,10 +74,20 @@ func TestPGPersistenceAcrossRestart(t *testing.T) {
 		}
 	}
 
-	// 1. Mint a key (idempotency-keyed), then restart: the key must
-	// authenticate on the new instance.
+	// 1. Mint an operator key with the legacy token (no idempotency
+	// key: minting retires the legacy credential, so the keyed request
+	// below must run under a key that stays valid across the restart),
+	// then a second key under an Idempotency-Key presented with THAT
+	// operator key.
+	res0 := adminDo(t, srv1, "dev-admin-token", "POST", "/v1/admin/keys", `{"role":"operator"}`, "")
+	var operator struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(res0.Body.Bytes(), &operator); err != nil || operator.Key == "" {
+		t.Fatalf("operator key create failed: code=%d body=%s", res0.Code, res0.Body.String())
+	}
 	idemKey := "pg-idem-" + time.Now().Format("150405.000000000")
-	res := adminDo(t, srv1, "dev-admin-token", "POST", "/v1/admin/keys?x=1", `{"role":"operator"}`, idemKey)
+	res := adminDo(t, srv1, operator.Key, "POST", "/v1/admin/keys?x=1", `{"role":"operator"}`, idemKey)
 	var created struct {
 		Key    string `json:"key"`
 		Prefix string `json:"prefix"`
@@ -98,9 +108,15 @@ func TestPGPersistenceAcrossRestart(t *testing.T) {
 	}
 
 	// 2. Idempotent replay across the restart: same route + same
-	// Idempotency-Key on server 2 must return the FIRST response
-	// (same key material) from the idempotency_keys table.
-	res2 := adminDo(t, srv2, created.Key, "POST", "/v1/admin/keys?x=1", `{"role":"agent"}`, idemKey)
+	// Idempotency-Key FROM THE SAME CREDENTIAL on server 2 must return
+	// the FIRST response (same key material) from the idempotency_keys
+	// table. The registry is namespaced by caller identity — a
+	// different credential presenting the same client key is a
+	// different operation and must never receive this response (that
+	// isolation is what stops cross-tenant replay; a cross-credential
+	// "replay" would hand the second caller the first caller's minted
+	// key material).
+	res2 := adminDo(t, srv2, operator.Key, "POST", "/v1/admin/keys?x=1", `{"role":"operator"}`, idemKey)
 	if res2.Code != 201 || res2.Header().Get("X-Idempotent-Replay") != "true" {
 		t.Fatalf("cross-restart replay = %d replay=%q body=%s", res2.Code, res2.Header().Get("X-Idempotent-Replay"), res2.Body.String())
 	}
@@ -109,6 +125,25 @@ func TestPGPersistenceAcrossRestart(t *testing.T) {
 	}
 	if err := json.Unmarshal(res2.Body.Bytes(), &replayed); err != nil || replayed.Key != created.Key {
 		t.Fatalf("replay returned a different key material (minted twice?)")
+	}
+	// A DIFFERENT credential with the same client key must not see
+	// that stored response — it mints its own key instead.
+	res2b := adminDo(t, srv2, operator.Key, "POST", "/v1/admin/keys", `{"role":"operator"}`, "")
+	var operator2 struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(res2b.Body.Bytes(), &operator2); err != nil || operator2.Key == "" {
+		t.Fatalf("second operator key create failed: code=%d body=%s", res2b.Code, res2b.Body.String())
+	}
+	resAlt := adminDo(t, srv2, operator2.Key, "POST", "/v1/admin/keys?x=1", `{"role":"agent"}`, idemKey)
+	if resAlt.Header().Get("X-Idempotent-Replay") == "true" {
+		t.Fatalf("cross-credential replay leaked the first caller's response: %s", resAlt.Body.String())
+	}
+	var other struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(resAlt.Body.Bytes(), &other); err != nil || other.Key == "" || other.Key == created.Key {
+		t.Fatalf("second credential must mint its own key: code=%d body=%s", resAlt.Code, resAlt.Body.String())
 	}
 
 	// 3. AXB binding survives a restart.

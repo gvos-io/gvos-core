@@ -132,9 +132,9 @@ var admitScript = rds.NewScript(`
 local cid = ARGV[1]
 local score = tonumber(ARGV[2])
 local n = #KEYS
--- Drop ledger members older than the zombie TTL before ZCARD so a
--- busy account's key-level EXPIRE refresh cannot keep crashed-replica
--- callIDs forever.
+-- Drop members whose heartbeat (score) is older than the zombie TTL.
+-- Score is last-seen unix time, refreshed by Touch; a start-time
+-- score used to evict calls that were still up past 15 minutes.
 local cutoff = score - ` + fmt.Sprint(ZombieTTLSeconds) + `
 for i = 1, n do
   redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', cutoff)
@@ -341,8 +341,34 @@ func (a *AdmissionR) AdmitCPS(ctx context.Context, accountID string, sec int64, 
 	return nil
 }
 
-// Zombies lists ledger members older than the TTL (the sweeper's
-// cross-replica settle source).
+// Touch refreshes the heartbeat score of a live call on every chain
+// key and renews the key TTL. XX means a missing member is not
+// reinserted: End already removed it. The score is last-seen, not
+// start time — a start-time score made the admit script delete every
+// call older than ZombieTTL while it was still up.
+func (a *AdmissionR) Touch(ctx context.Context, callID string, chain []string, at time.Time) error {
+	if len(chain) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
+	defer cancel()
+	pipe := a.rdb.Raw().Pipeline()
+	score := float64(at.Unix())
+	for _, id := range chain {
+		k := callsKey(id)
+		pipe.ZAddArgs(ctx, k, redis.ZAddArgs{
+			XX:      true,
+			Members: []redis.Z{{Score: score, Member: callID}},
+		})
+		pipe.Expire(ctx, k, ZombieTTL)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Zombies lists ledger members whose heartbeat is older than the TTL
+// (the sweeper's cross-replica settle source). Score is last Touch,
+// falling back to start time until the first heartbeat.
 func (a *AdmissionR) Zombies(ctx context.Context, accountID string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
 	defer cancel()

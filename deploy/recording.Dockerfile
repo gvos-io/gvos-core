@@ -59,13 +59,12 @@ COPY --from=build /usr/local/bin/rtpengine-recording /usr/local/bin/rtpengine-re
 
 # Per-track files (every RTP SSRC its own file, --output-mixed off):
 # the agent/user split is the uploader's job (DUX metadata + A-leg
-# from-tag); MP3 64kbps mono is ~0.5MB/min and plays everywhere.
+# from-tag). Early stage is PCM WAV only — no MP3 encode.
 ENTRYPOINT ["rtpengine-recording", \
     "--spool-dir=/rec/spool", \
     "--output-dir=/rec/output", \
     "--output-storage=file", \
-    "--output-format=mp3", \
-    "--mp3-bitrate=64000", \
+    "--output-format=wav", \
     "--output-single", \
     "--output-mixed=off", \
     "--output-pattern=%c-%t"]

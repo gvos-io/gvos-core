@@ -95,6 +95,17 @@ func (s *Store) Lookup(plaintext string) (Key, bool) {
 	return *k, true
 }
 
+// Known reports whether a live key exists for the plaintext, without
+// touching LastUsed. The rate-limit middleware asks on every request
+// and must neither take the write lock nor churn last_used — it only
+// needs "is this credential real" to decide bucket attribution.
+func (s *Store) Known(plaintext string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	k, ok := s.keys[HashKey(plaintext)]
+	return ok && k.RevokedAt == nil
+}
+
 // Revoke removes a key by prefix.
 func (s *Store) Revoke(prefix string) int {
 	s.mu.Lock()

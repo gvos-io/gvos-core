@@ -93,7 +93,7 @@ func (s *Server) handleRateUpsert(w http.ResponseWriter, r *http.Request) {
 	s.emit(events.SubjectCfgReload, map[string]string{"entity": "rate"})
 	// Rate changes re-price the gateways: re-broadcast the LCR order
 	// (cheapest-first may have flipped) alongside the rate event.
-	s.emit(events.SubjectCfgReload, map[string]any{"entity": "gateway", "gateways": s.lcrGateways()})
+	s.emitGatewaySet()
 	writeJSON(w, 200, map[string]any{"prefix": req.Prefix, "price": req.Price})
 }
 

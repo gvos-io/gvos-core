@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gvos-io/gvos-core/internal/billingdomain/account"
@@ -87,8 +88,15 @@ type Call struct {
 	// dialog, so a second dialog reusing a live Call-ID is refused.
 	FromTag string
 
-	metaCheck time.Time // unanswered: last shared-meta answer lookup
-	closed    bool      // set by End under m.mu; Interim refunds if it races past End
+	metaCheck   time.Time // unanswered: last shared-meta answer lookup
+	ledgerTouch time.Time // last admission-score refresh (heartbeat, not start)
+	closed      bool      // set by End under m.mu; Interim refunds if it races past End
+	settling    bool      // End owns this call; Interim must not reserve more
+
+	// chain is the account chain (leaf first) captured at insert: the
+	// live/subtree counters decrement exactly what they incremented,
+	// even if the account is re-parented while the call is up.
+	chain []string
 }
 
 // billStart is where talk time counts from: the answer when it is
@@ -154,11 +162,160 @@ type Manager struct {
 	meta        *CallMetaStore   // nil = no cross-replica settle fallback
 	charger     *billing.Charger
 	teardown    TeardownFunc
+	onCDR       func(*CDR)    // sweeper / orphan settle hands the CDR to the API
 	interval    time.Duration // interim deduction period
 	ringTimeout time.Duration // unanswered calls lose their pre-answer lock after this
 	now         func() time.Time
 	lastRelease map[string]string // callID -> release reason set at teardown
+	// lastReleaseAt is WHEN core decided to end the call: the zombie
+	// sweep caps the billable window there, so a forced teardown whose
+	// BYE was lost is never billed to the sweep instant.
+	lastReleaseAt map[string]time.Time
+
+	// Admission counters (local path): every start used to re-scan the
+	// whole call map — and for a capped ancestor, copy the whole
+	// account registry — under m.mu, making each start O(live calls ×
+	// depth) at exactly the moment (a traffic spike) the lock is most
+	// contended. The counters turn admission into O(chain depth).
+	live        map[string]int // exact-account live calls
+	subtreeLive map[string]int // live calls of an account and its descendants
+	cpsSec      int64          // second the cps windows count
+	cpsSelf     map[string]int // starts this second, exact account
+	cpsSubtree  map[string]int // starts this second, account + descendants
+
+	// Background loops (zombie sweeper, interim driver, ledger
+	// sweeper). Each Start* registers here so a shutdown can stop them
+	// all before the balance authority goes away.
+	loopsMu   sync.Mutex
+	loops     map[chan struct{}]struct{}
+	loopsWG   sync.WaitGroup
+	stopping  bool
+	loopTicks atomic.Int64
 }
+
+// chainIDs flattens a charging chain (leaf first) to account ids.
+func chainIDs(chain []*account.Account) []string {
+	ids := make([]string, len(chain))
+	for i, a := range chain {
+		ids[i] = a.ID
+	}
+	return ids
+}
+
+// trackLocked folds one call into (delta=+1) or out of (delta=-1) the
+// live counters. Caller holds m.mu.
+func (m *Manager) trackLocked(c *Call, delta int) {
+	if c == nil || len(c.chain) == 0 {
+		return
+	}
+	m.live[c.AccountID] += delta
+	if m.live[c.AccountID] <= 0 {
+		delete(m.live, c.AccountID)
+	}
+	for _, id := range c.chain {
+		m.subtreeLive[id] += delta
+		if m.subtreeLive[id] <= 0 {
+			delete(m.subtreeLive, id)
+		}
+	}
+}
+
+// cpsAddLocked records one accepted start in the per-second windows,
+// resetting them when the second rolled over. Caller holds m.mu.
+func (m *Manager) cpsAddLocked(c *Call, sec int64) {
+	if m.cpsSec != sec {
+		m.cpsSec = sec
+		m.cpsSelf = map[string]int{}
+		m.cpsSubtree = map[string]int{}
+	}
+	m.cpsSelf[c.AccountID]++
+	for _, id := range c.chain {
+		m.cpsSubtree[id]++
+	}
+}
+
+// startLoop runs tick on a ticker until stop. The stop func is safe to
+// call more than once, and so is StopBackground.
+func (m *Manager) startLoop(interval time.Duration, tick func()) (stop func()) {
+	done := make(chan struct{})
+	m.loopsMu.Lock()
+	if m.stopping {
+		m.loopsMu.Unlock()
+		return func() {}
+	}
+	if m.loops == nil {
+		m.loops = map[chan struct{}]struct{}{}
+	}
+	m.loops[done] = struct{}{}
+	m.loopsWG.Add(1)
+	m.loopsMu.Unlock()
+
+	go func() {
+		defer m.loopsWG.Done()
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				m.loopTicks.Add(1)
+				tick()
+			}
+		}
+	}()
+	return func() { m.stopLoop(done) }
+}
+
+// stopLoop ends one loop; only the first call does anything.
+func (m *Manager) stopLoop(done chan struct{}) {
+	m.loopsMu.Lock()
+	defer m.loopsMu.Unlock()
+	if _, running := m.loops[done]; running {
+		delete(m.loops, done)
+		close(done)
+	}
+}
+
+// StopBackground stops every background loop and returns once each has
+// left its tick. Shutdown must run it BEFORE the balance authority is
+// closed: a loop caught a tick later used to hit a closed Redis handle.
+// Afterwards no loop can be started on this manager.
+func (m *Manager) StopBackground() {
+	m.loopsMu.Lock()
+	m.stopping = true
+	for done := range m.loops {
+		delete(m.loops, done)
+		close(done)
+	}
+	m.loopsMu.Unlock()
+	m.loopsWG.Wait()
+}
+
+// BackgroundLoops reports how many loops are running (observability,
+// tests).
+func (m *Manager) BackgroundLoops() int {
+	m.loopsMu.Lock()
+	defer m.loopsMu.Unlock()
+	return len(m.loops)
+}
+
+// Ticks is the total number of loop ticks so far (tests).
+func (m *Manager) Ticks() int64 { return m.loopTicks.Load() }
+
+// SetCDRHandler receives every CDR the manager settles on its own
+// (zombie sweeper, orphan ledger). The HTTP/NATS end path does not
+// use it — those callers already run the package/persist pipeline.
+func (m *Manager) SetCDRHandler(fn func(*CDR)) { m.onCDR = fn }
+
+func (m *Manager) deliverCDR(cdr *CDR) {
+	if cdr == nil || m.onCDR == nil {
+		return
+	}
+	m.onCDR(cdr)
+}
+
+func callStopped(c *Call) bool { return c.closed || c.settling }
 
 // SetRingTimeout bounds how long a never-answered call keeps its
 // pre-answer lock and its ledger slot. It must exceed the edge's
@@ -214,20 +371,7 @@ func (m *Manager) StartLedgerSweeper(interval time.Duration) (stop func()) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
-	done := make(chan struct{})
-	go func() {
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-t.C:
-				m.sweepLedger()
-			}
-		}
-	}()
-	return func() { close(done) }
+	return m.startLoop(interval, m.sweepLedger)
 }
 
 func (m *Manager) sweepLedger() {
@@ -245,11 +389,94 @@ func (m *Manager) sweepLedger() {
 			continue
 		}
 		for _, cid := range zombies {
-			if err := m.adm.Remove(ctx, a.ID, cid); err != nil {
-				log.Printf("ledger zombie remove %s/%s: %v", a.ID, cid, err)
+			m.mu.Lock()
+			c, local := m.calls[cid]
+			m.mu.Unlock()
+			if local {
+				// Still on this replica: the score went stale because
+				// the heartbeat missed. Refresh it; the local sweeper
+				// owns the money if the call is actually dead.
+				m.touchLedger(c, true)
+				continue
 			}
+			if m.meta == nil {
+				if err := m.adm.Remove(ctx, a.ID, cid); err != nil {
+					log.Printf("ledger zombie remove %s/%s: %v", a.ID, cid, err)
+				}
+				continue
+			}
+			cdr, err := m.endFromMeta(cid, 0)
+			if err == nil {
+				log.Printf("ORPHAN-SETTLE call=%s account=%s", cid, a.ID)
+				m.deliverCDR(cdr)
+				continue
+			}
+			if errors.Is(err, ErrUnknownCall) {
+				if err := m.adm.Remove(ctx, a.ID, cid); err != nil {
+					log.Printf("ledger zombie remove %s/%s: %v", a.ID, cid, err)
+				}
+				continue
+			}
+			log.Printf("ledger zombie settle %s/%s: %v", a.ID, cid, err)
 		}
 	}
+}
+
+// ledgerHeartbeat is how often a live call refreshes its admission
+// score. The zombie cutoff is 15 minutes, so a 1-minute heartbeat
+// still leaves a wide gap when a replica dies.
+const ledgerHeartbeat = time.Minute
+
+// touchLedger moves the call's admission score to now on every chain
+// key. The score is a heartbeat: the admit script drops members whose
+// score is older than ZombieTTL, and a start-time score made every
+// call longer than 15 minutes look dead (concurrent caps then oversold).
+// force ignores the local throttle (the sweeper is already looking at
+// a stale score).
+func (m *Manager) touchLedger(c *Call, force bool) {
+	if m.adm == nil || c == nil {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	if callStopped(c) {
+		m.mu.Unlock()
+		return
+	}
+	c.LastActive = now
+	if !force && !c.ledgerTouch.IsZero() && now.Sub(c.ledgerTouch) < ledgerHeartbeat {
+		m.mu.Unlock()
+		return
+	}
+	accountID := c.AccountID
+	callID := c.ID
+	m.mu.Unlock()
+
+	chain, err := m.store.Chain(accountID)
+	if err != nil {
+		return
+	}
+	keys := []string{accountID}
+	for _, a := range chain {
+		if a.ID != accountID {
+			keys = append(keys, a.ID)
+		}
+	}
+	if err := m.adm.Touch(context.Background(), callID, keys, now); err != nil {
+		log.Printf("admission heartbeat %s: %v", callID, err)
+		m.mu.Lock()
+		if !callStopped(c) {
+			c.LastActive = now
+		}
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Lock()
+	if !callStopped(c) {
+		c.ledgerTouch = now
+		c.LastActive = now
+	}
+	m.mu.Unlock()
 }
 
 // reserve/commit route through the balance authority (fail-closed on
@@ -318,6 +545,12 @@ func NewManager(store *account.Store, teardown TeardownFunc, interval time.Durat
 		ringTimeout: DefaultRingTimeout,
 		now:         time.Now,
 		lastRelease: map[string]string{},
+
+		lastReleaseAt: map[string]time.Time{},
+		live:          map[string]int{},
+		subtreeLive:   map[string]int{},
+		cpsSelf:       map[string]int{},
+		cpsSubtree:    map[string]int{},
 	}
 }
 
@@ -341,20 +574,7 @@ func (m *Manager) StartSweeper(timeout time.Duration, interval time.Duration) (s
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
-	done := make(chan struct{})
-	go func() {
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-t.C:
-				m.sweep(timeout)
-			}
-		}
-	}()
-	return func() { close(done) }
+	return m.startLoop(interval, func() { m.sweep(timeout) })
 }
 
 // StartInterimDriver launches the periodic deduction loop: every
@@ -369,20 +589,7 @@ func (m *Manager) StartInterimDriver(interval time.Duration) (stop func()) {
 	if interval <= 0 {
 		interval = m.interval
 	}
-	done := make(chan struct{})
-	go func() {
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-t.C:
-				m.driveInterim()
-			}
-		}
-	}()
-	return func() { close(done) }
+	return m.startLoop(interval, m.driveInterim)
 }
 
 // interimWorkersBase is the parallel fan-out for one Interim pass.
@@ -475,15 +682,28 @@ func (m *Manager) sweep(timeout time.Duration) {
 			active = c.Start
 		}
 		if now.Sub(active) > timeout {
-			victims = append(victims, victim{id, int(now.Sub(c.Start).Seconds())})
+			// A call core ALREADY tore down (balance-exhausted, its BYE
+			// lost) is billed only up to that decision — charging to the
+			// sweep instant bills ~timeout extra minutes on a call that
+			// was killed for having no money.
+			endAt := now
+			if at, ok := m.lastReleaseAt[id]; ok && !at.IsZero() && at.Before(now) {
+				endAt = at
+			}
+			secs := int(endAt.Sub(c.billStart()).Seconds())
+			if secs < 0 {
+				secs = 0
+			}
+			victims = append(victims, victim{id, secs})
 		}
 	}
 	m.mu.Unlock()
 
 	for _, id := range unanswered {
 		m.markRelease(id, ReleaseNoAnswer)
-		if _, err := m.End(id, 0); err == nil {
+		if cdr, err := m.End(id, 0); err == nil {
 			noAnswerSwept.Inc(1)
+			m.deliverCDR(cdr)
 		}
 	}
 
@@ -492,8 +712,9 @@ func (m *Manager) sweep(timeout time.Duration) {
 		if m.teardown != nil {
 			m.teardown(v.id, "zombie-timeout")
 		}
-		if _, err := m.End(v.id, v.d); err == nil {
+		if cdr, err := m.End(v.id, v.d); err == nil {
 			zombieSwept.Inc(1)
+			m.deliverCDR(cdr)
 		}
 	}
 }
@@ -502,6 +723,19 @@ func (m *Manager) sweep(timeout time.Duration) {
 const (
 	ReleaseNoAnswer = "no-answer" // never answered: zero cost, lock released
 )
+
+// IsCoreRelease reports whether reason was recorded BY CORE — a
+// platform-side teardown (billing, sweeps, cross-replica settle), not
+// the edge's two-word BYE vocabulary ("normal"/"no-answer"). Such a
+// reason is why the call ended and must win over the edge's generic
+// label when both reach the CDR.
+func IsCoreRelease(reason string) bool {
+	switch reason {
+	case "balance-exhausted", "zombie-timeout", "undercollected", "remote-settle":
+		return true
+	}
+	return false
+}
 
 // Start is StartDialog for callers that have no SIP From-tag to offer
 // (the HTTP demo face, the load generator).
@@ -528,25 +762,7 @@ func callDirection(direction string) string {
 // StartDialog stays for the historical outbound call sites. The opts
 // ride the Call struct (persisted to shared meta for remote settle).
 func (m *Manager) StartDialogOpts(callID, accountID, fromTag, dest string, e *rate.Entry, expectedSecs int, recorded bool, opts CallOpts) error {
-	err := m.StartDialog(callID, accountID, fromTag, dest, e, expectedSecs, recorded)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	if c, ok := m.calls[callID]; ok {
-		c.Direction = callDirection(opts.Direction)
-		c.GatewayID = opts.GatewayID
-	}
-	var metaCopy *Call
-	if c, ok := m.calls[callID]; ok {
-		cp := *c
-		metaCopy = &cp
-	}
-	m.mu.Unlock()
-	if metaCopy != nil {
-		m.putMeta(metaCopy)
-	}
-	return nil
+	return m.startDialog(callID, accountID, fromTag, dest, e, expectedSecs, recorded, opts)
 }
 
 // StartDialog reserves the estimate and registers the call, after
@@ -565,6 +781,10 @@ func (m *Manager) StartDialogOpts(callID, accountID, fromTag, dest string, e *ra
 // Chain errors (account cycles) fail closed: a chain that cannot be
 // walked cannot be billed.
 func (m *Manager) StartDialog(callID, accountID, fromTag, dest string, e *rate.Entry, expectedSecs int, recorded bool) error {
+	return m.startDialog(callID, accountID, fromTag, dest, e, expectedSecs, recorded, CallOpts{})
+}
+
+func (m *Manager) startDialog(callID, accountID, fromTag, dest string, e *rate.Entry, expectedSecs int, recorded bool, opts CallOpts) error {
 	acc, err := m.store.Get(accountID)
 	if err != nil {
 		return err
@@ -644,70 +864,101 @@ func (m *Manager) StartDialog(callID, accountID, fromTag, dest string, e *rate.E
 			Lock:        est,
 			Recorded:    recorded,
 			FromTag:     fromTag,
+			Direction:   callDirection(opts.Direction),
+			GatewayID:   opts.GatewayID,
+			chain:       chainIDs(chain),
 		}
 		m.mu.Lock()
 		m.calls[callID] = c
+		// The live counters back LiveByAccounts (tenant live-count face)
+		// in BOTH modes; admission itself runs on the shared ledger here.
+		m.trackLocked(c, 1)
+		metaCopy := *c
 		m.mu.Unlock()
-		m.putMeta(c)
+		m.putMeta(&metaCopy)
 		return nil
 	}
 
-	// Local admission (single replica): the map walks are microsecond
-	// scale, so they stay under the lock that already guards the map.
-	// The clock is read once, before the lock.
+	// Local admission (single replica). The counter reads stay under
+	// m.mu (O(chain depth), no map scans); the balance reserve does
+	// not — holding the process lock across a Redis RTT serialized
+	// every start behind one round trip. The call is inserted before
+	// the reserve so concurrent/CPS counts include it; a failed
+	// reserve removes it again. putMeta runs after the unlock, and the
+	// settle-key guard keeps a racing End from being overwritten.
 	now := m.now()
+	chain, err := m.store.Chain(accountID)
+	if err != nil {
+		return err
+	}
+	sec := now.Unix()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if err := m.admitConcurrent(accountID, acc); err != nil {
+	if err := m.admitConcurrent(acc, chain); err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	if err := m.admitCPS(accountID, now); err != nil {
+	if err := m.admitCPS(chain, sec); err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	if err := m.reserve(context.Background(), accountID, est); err != nil {
-		return err
-	}
-	start := now
 	c := &Call{
 		ID:          callID,
 		AccountID:   accountID,
 		Destination: dest,
 		Rate:        e,
-		Start:       start,
-		LastActive:  start,
+		Start:       now,
+		LastActive:  now,
 		Lock:        est,
 		Recorded:    recorded,
 		FromTag:     fromTag,
+		Direction:   callDirection(opts.Direction),
+		GatewayID:   opts.GatewayID,
+		chain:       chainIDs(chain),
 	}
 	m.calls[callID] = c
-	// putMeta needs the unlock for Redis; defer Unlock above — call after return via...
-	// Local path holds m.mu; write meta after unlock by copying.
+	m.trackLocked(c, 1)
+	m.cpsAddLocked(c, sec)
+	m.mu.Unlock()
+	if err := m.reserve(context.Background(), accountID, est); err != nil {
+		m.mu.Lock()
+		accrued := money.Amount(0)
+		if cur, ok := m.calls[callID]; ok && cur == c {
+			accrued = cur.Accrued
+			cur.closed = true
+			delete(m.calls, callID)
+			m.trackLocked(cur, -1)
+		}
+		m.mu.Unlock()
+		if accrued > 0 {
+			_ = m.commit(accountID, accrued, 0)
+		}
+		return err
+	}
+	m.mu.Lock()
 	metaCopy := *c
-	go func() { m.putMeta(&metaCopy) }()
+	m.mu.Unlock()
+	m.putMeta(&metaCopy)
 	return nil
 }
 
 // admitConcurrent enforces the account's own concurrent limit and, via
 // the chain walk, the limits of every ancestor (agents cap their
-// sub-tree). Caller holds m.mu.
-func (m *Manager) admitConcurrent(accountID string, acc *account.Account) error {
-	live := m.liveCountLocked(accountID)
-	if acc.Concurrent > 0 && live >= acc.Concurrent {
-		return &ErrLimit{AccountID: accountID, Kind: "concurrent",
-			Detail: fmt.Sprintf("%d live >= cap %d", live, acc.Concurrent)}
+// sub-tree). Reads the maintained counters — the old form re-scanned
+// the whole call map per start and, for a capped ancestor, copied the
+// whole account registry under m.mu. Caller holds m.mu.
+func (m *Manager) admitConcurrent(acc *account.Account, chain []*account.Account) error {
+	if acc.Concurrent > 0 {
+		if live := m.live[acc.ID]; live >= acc.Concurrent {
+			return &ErrLimit{AccountID: acc.ID, Kind: "concurrent",
+				Detail: fmt.Sprintf("%d live >= cap %d", live, acc.Concurrent)}
+		}
 	}
 	// Ancestors: count the whole sub-tree under each limit.
-	chain, err := m.store.Chain(accountID)
-	if err != nil {
-		return err
-	}
 	for _, a := range chain {
-		if a.Concurrent <= 0 || a.ID == accountID {
+		if a.Concurrent <= 0 || a.ID == acc.ID {
 			continue
 		}
-		live := m.subtreeLiveLocked(a.ID)
-		if live >= a.Concurrent {
+		if live := m.subtreeLive[a.ID]; live >= a.Concurrent {
 			return &ErrLimit{AccountID: a.ID, Kind: "concurrent",
 				Detail: fmt.Sprintf("sub-tree live %d >= cap %d", live, a.Concurrent)}
 		}
@@ -715,54 +966,25 @@ func (m *Manager) admitConcurrent(accountID string, acc *account.Account) error 
 	return nil
 }
 
-// maxChainDepth bounds a parent walk (the store already refuses cycles
-// on a well-formed tree; this is the belt for a broken one).
-const maxChainDepth = 64
-
-// inSubtreeLocked reports whether accountID is rootID or descends
-// from it. Caller holds m.mu.
-func (m *Manager) inSubtreeLocked(rootID, accountID string) bool {
-	cur := accountID
-	for i := 0; i < maxChainDepth && cur != ""; i++ {
-		if cur == rootID {
-			return true
-		}
-		a, err := m.store.Get(cur)
-		if err != nil {
-			return false
-		}
-		cur = a.ParentID
-	}
-	return false
-}
-
 // admitCPS enforces the calls-per-second cap of the calling account
 // (its own starts) and of every capped ancestor (the starts of its
 // whole sub-tree). Ancestor CPS used to be silently ignored: only the
-// leaf's own cap was checked. now is the start instant (the caller
-// reads the clock once, outside m.mu). Caller holds m.mu.
-func (m *Manager) admitCPS(accountID string, now time.Time) error {
-	chain, err := m.store.Chain(accountID)
-	if err != nil {
-		return err
+// leaf's own cap was checked. sec is the start second (the caller
+// reads the clock once, outside m.mu). Counts come from the
+// per-second windows maintained at insert: a start REJECTED here
+// burns no slot, exactly like the old map scan (a rejected start
+// never entered m.calls). Caller holds m.mu.
+func (m *Manager) admitCPS(chain []*account.Account, sec int64) error {
+	if m.cpsSec != sec {
+		return nil // new second: both windows are empty
 	}
-	sec := now.Unix()
 	for i, a := range chain {
 		if a.CPS <= 0 {
 			continue
 		}
-		started := 0
-		for _, c := range m.calls {
-			if c.Start.Unix() != sec {
-				continue
-			}
-			if i == 0 {
-				if c.AccountID == accountID {
-					started++
-				}
-			} else if m.inSubtreeLocked(a.ID, c.AccountID) {
-				started++
-			}
+		started := m.cpsSubtree[a.ID]
+		if i == 0 {
+			started = m.cpsSelf[a.ID] // the caller's own starts, not its sub-tree's
 		}
 		if started >= a.CPS {
 			detail := fmt.Sprintf("%d starts this second >= cap %d", started, a.CPS)
@@ -773,51 +995,6 @@ func (m *Manager) admitCPS(accountID string, now time.Time) error {
 		}
 	}
 	return nil
-}
-
-// liveCountLocked counts live calls of one exact account.
-func (m *Manager) liveCountLocked(accountID string) int {
-	n := 0
-	for _, c := range m.calls {
-		if c.AccountID == accountID {
-			n++
-		}
-	}
-	return n
-}
-
-// subtreeLiveLocked counts live calls of the account and every
-// descendant. The account tree is small (chain walk per start is
-// acceptable at spike scale; production moves this to a counter).
-func (m *Manager) subtreeLiveLocked(rootID string) int {
-	desc := map[string]bool{rootID: true}
-	// Walk all accounts once, marking those whose chain passes rootID.
-	all, _ := m.store.List()
-	byID := map[string]*account.Account{}
-	for _, a := range all {
-		byID[a.ID] = a
-	}
-	for _, a := range all {
-		cur := a.ID
-		for cur != "" {
-			if cur == rootID {
-				desc[a.ID] = true
-				break
-			}
-			p := byID[cur]
-			if p == nil {
-				break
-			}
-			cur = p.ParentID
-		}
-	}
-	n := 0
-	for _, c := range m.calls {
-		if desc[c.AccountID] {
-			n++
-		}
-	}
-	return n
 }
 
 // Interim runs the periodic deduction for one call: it charges the
@@ -831,8 +1008,13 @@ func (m *Manager) Interim(callID string) (bool, error) {
 		m.mu.Unlock()
 		return false, fmt.Errorf("%w %q", ErrUnknownCall, callID)
 	}
+	if callStopped(c) {
+		m.mu.Unlock()
+		return false, nil
+	}
 	if !c.Answered {
 		m.mu.Unlock()
+		m.touchLedger(c, false)
 		return m.interimUnanswered(c)
 	}
 	// Talk time counts from the answer, not the INVITE: ringing is not
@@ -841,6 +1023,7 @@ func (m *Manager) Interim(callID string) (bool, error) {
 	c.Tick++
 	entry := c.Rate
 	m.mu.Unlock()
+	m.touchLedger(c, false)
 
 	_, cost, err := m.charger.ChargeFor(entry, elapsed)
 	if err != nil {
@@ -850,7 +1033,7 @@ func (m *Manager) Interim(callID string) (bool, error) {
 	// Cost so far vs already deducted: reconcile the difference. The
 	// accrued fold-in happens under the lock (End races this loop).
 	m.mu.Lock()
-	if c.closed {
+	if callStopped(c) {
 		m.mu.Unlock()
 		return false, nil
 	}
@@ -861,9 +1044,17 @@ func (m *Manager) Interim(callID string) (bool, error) {
 			if errors.Is(err, account.ErrUnavailable) || errors.Is(err, account.ErrNotSeeded) {
 				// The authority is down; the caller is not broke. Keep
 				// the call up — an outage used to tear down every live
-				// call — and let End settle the full cost.
+				// call — and let End settle the full cost. LastActive
+				// must move too: the zombie sweeper keys off it, and a
+				// frozen clock force-settled every live call after the
+				// sweeper timeout.
 				interimAuthorityFailOpen.Inc(1)
 				log.Printf("INTERIM reserve unavailable call=%s (call kept up): %v", callID, err)
+				m.mu.Lock()
+				if !callStopped(c) {
+					c.LastActive = m.now()
+				}
+				m.mu.Unlock()
 				return true, nil
 			}
 			// Cannot afford the next interval: forced teardown.
@@ -876,7 +1067,7 @@ func (m *Manager) Interim(callID string) (bool, error) {
 		// Reserve already deducted; fold into Accrued. If End settled
 		// while we held the reservation, refund immediately.
 		m.mu.Lock()
-		if c.closed {
+		if callStopped(c) {
 			m.mu.Unlock()
 			_ = m.commit(c.AccountID, delta, 0)
 			return false, nil
@@ -890,7 +1081,7 @@ func (m *Manager) Interim(callID string) (bool, error) {
 		}
 	} else if delta < 0 {
 		m.mu.Lock()
-		if c.closed {
+		if callStopped(c) {
 			m.mu.Unlock()
 			return false, nil
 		}
@@ -905,7 +1096,7 @@ func (m *Manager) Interim(callID string) (bool, error) {
 		}
 	} else {
 		m.mu.Lock()
-		if !c.closed {
+		if !callStopped(c) {
 			c.LastActive = m.now()
 		}
 		m.mu.Unlock()
@@ -921,7 +1112,7 @@ func (m *Manager) Interim(callID string) (bool, error) {
 		return true, nil
 	}
 	m.mu.Lock()
-	if c.closed {
+	if callStopped(c) {
 		m.mu.Unlock()
 		return false, nil
 	}
@@ -1038,7 +1229,7 @@ func (m *Manager) interimUnanswered(c *Call) (bool, error) {
 		at = c.Start
 	}
 	m.mu.Lock()
-	if !c.closed && !c.Answered {
+	if !callStopped(c) && !c.Answered {
 		c.Answered, c.AnswerTime = true, at
 	}
 	m.mu.Unlock()
@@ -1046,10 +1237,21 @@ func (m *Manager) interimUnanswered(c *Call) (bool, error) {
 }
 
 // markRelease remembers why a call is being torn down so the CDR can
-// carry it (End reads and clears it).
+// carry it (End reads and clears it). First reason wins: core decided
+// the end of this call ONCE (balance-exhausted, ring timeout); a later
+// pass — the zombie sweep finalizing a call whose BYE was lost — must
+// neither overwrite the reason nor move the timestamp that caps the
+// billable window. The clock is read OUTSIDE the lock: m.now is
+// caller-supplied and must never run under m.mu — a clock that blocks
+// (the sweeper test's channel clock) would deadlock the map against
+// every other reader.
 func (m *Manager) markRelease(callID, reason string) {
+	at := m.now()
 	m.mu.Lock()
-	m.lastRelease[callID] = reason
+	if m.lastRelease[callID] == "" {
+		m.lastRelease[callID] = reason
+		m.lastReleaseAt[callID] = at
+	}
 	m.mu.Unlock()
 }
 
@@ -1068,10 +1270,16 @@ func (m *Manager) End(callID string, seconds int) (*CDR, error) {
 		}
 		return nil, fmt.Errorf("%w %q", ErrUnknownCall, callID)
 	}
-	// Mark closed before deleting so a raced Interim refunds any
-	// reservation it already took against this Call pointer.
-	c.closed = true
-	delete(m.calls, callID)
+	if c.settling {
+		// Another End on this replica already owns the settle.
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w %q", ErrUnknownCall, callID)
+	}
+	// settling stops Interim from taking a new reservation. The call
+	// stays in the map until the settle lock is ours: a Redis error
+	// must leave it retryable, and a lost lock means a peer already
+	// charged so we only drop local state.
+	c.settling = true
 	answered := c.Answered
 	accountID := c.AccountID
 	entry := c.Rate
@@ -1082,27 +1290,47 @@ func (m *Manager) End(callID string, seconds int) (*CDR, error) {
 	dest := c.Destination
 	direction := c.Direction
 	gwID := c.GatewayID
-	// Read-and-clear the release reason under the same lock: the old
-	// post-unlock read raced driveInterim's snapshot pass (both touch
-	// m.lastRelease unlocked) and crashed the whole process under
-	// load ("fatal error: concurrent map read and map write",
-	// observed at 200CPS with concurrent BYE storm + interim tick).
 	release := m.lastRelease[callID]
-	delete(m.lastRelease, callID)
+	m.mu.Unlock()
+
+	if m.meta != nil {
+		claimed, err := m.meta.ClaimSettle(context.Background(), callID, start.UnixMilli())
+		if err != nil {
+			m.mu.Lock()
+			if cur, ok := m.calls[callID]; ok && cur == c {
+				cur.settling = false
+			}
+			m.mu.Unlock()
+			return nil, fmt.Errorf("call settle claim %s: %w", callID, err)
+		}
+		if !claimed {
+			m.abandonLocal(callID)
+			return nil, fmt.Errorf("%w %q", ErrUnknownCall, callID)
+		}
+		_ = m.meta.Delete(context.Background(), callID)
+	}
+
+	m.mu.Lock()
+	if cur, ok := m.calls[callID]; ok {
+		// Interim may have folded a tick between the snapshot and the
+		// claim. Re-read the money fields, then drop the call so a
+		// raced Interim refunds anything it reserved after this.
+		lock = cur.Lock
+		accrued = cur.Accrued
+		recorded = cur.Recorded
+		if rel := m.lastRelease[callID]; rel != "" {
+			release = rel
+		}
+		cur.closed = true
+		delete(m.calls, callID)
+		m.trackLocked(cur, -1)
+		delete(m.lastRelease, callID)
+		delete(m.lastReleaseAt, callID)
+	}
 	m.mu.Unlock()
 
 	if seconds < 0 {
 		seconds = 0
-	}
-	if m.meta != nil {
-		claimed, err := m.meta.ClaimSettle(context.Background(), callID, start.UnixMilli())
-		_ = m.meta.Delete(context.Background(), callID)
-		if err == nil && !claimed {
-			// A peer already remote-settled THIS call instance (the lock
-			// is keyed on Call-ID + start, so a reused Call-ID on a new
-			// call never trips it); the local map is stale.
-			return nil, fmt.Errorf("%w %q", ErrUnknownCall, callID)
-		}
 	}
 	if release == "" {
 		release = "normal"
@@ -1113,26 +1341,31 @@ func (m *Manager) End(callID string, seconds int) (*CDR, error) {
 	return m.finalizeEnd(callID, accountID, dest, direction, gwID, entry, start, lock, accrued, recorded, release, seconds)
 }
 
+// abandonLocal drops a call whose money a peer already settled.
+func (m *Manager) abandonLocal(callID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, ok := m.calls[callID]; ok {
+		c.closed = true
+		c.settling = true
+		delete(m.calls, callID)
+		m.trackLocked(c, -1)
+	}
+	delete(m.lastRelease, callID)
+	delete(m.lastReleaseAt, callID)
+}
+
 // endFromMeta settles a call that is not in the local map using the
 // Redis CallMeta snapshot (BYE landed on a different replica, or the
 // owner died). Take() ensures only one replica wins the settle race.
 func (m *Manager) endFromMeta(callID string, seconds int) (*CDR, error) {
-	// Take the meta first (read + delete: one peer wins it), then
-	// claim the settle lock for the call instance it names.
-	meta, ok, err := m.meta.Take(context.Background(), callID)
+	// Claim and delete are one Lua script: HGETALL then DEL let two
+	// peers both read the hash and both try to charge.
+	meta, ok, err := m.meta.TakeForSettle(context.Background(), callID)
 	if err != nil {
 		return nil, fmt.Errorf("call meta take %s: %w", callID, err)
 	}
 	if !ok {
-		return nil, fmt.Errorf("%w %q", ErrUnknownCall, callID)
-	}
-	claimed, err := m.meta.ClaimSettle(context.Background(), callID, meta.StartMs)
-	if err != nil {
-		return nil, fmt.Errorf("call settle claim %s: %w", callID, err)
-	}
-	if !claimed {
-		// The owner settled this instance locally; this replica's view
-		// is the stale one.
 		return nil, fmt.Errorf("%w %q", ErrUnknownCall, callID)
 	}
 	if seconds < 0 {
@@ -1289,15 +1522,15 @@ func (m *Manager) Live() int {
 }
 
 // LiveByAccounts counts live calls whose account is in the given set
-// (tenant-plane slice of the live count; the manager owns the map).
+// (tenant-plane slice of the live count). Reads the per-account
+// counters — the old form walked EVERY live call under the exclusive
+// lock on every tenant-poll of the live face.
 func (m *Manager) LiveByAccounts(set map[string]bool) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := 0
-	for _, c := range m.calls {
-		if set[c.AccountID] {
-			n++
-		}
+	for a := range set {
+		n += m.live[a]
 	}
 	return n
 }

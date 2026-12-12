@@ -14,9 +14,10 @@
 //	                                        │ probe success → healthy
 //	                                        │ probe failure → tripped(T×2, cap)
 //
-// 404/486 are explicitly NOT failures (callee faults are not gateway
-// faults — tripping a good gateway on an empty number is the most
-// expensive mistake a breaker can make). Counters are per-replica;
+// 404/486/480/487/600/603 are explicitly NOT failures (CalleeSide: a
+// callee or caller outcome is not a gateway fault — tripping a good
+// gateway on calls nobody picked up is the most expensive mistake a
+// breaker can make). Counters are per-replica;
 // state transitions converge via cfg.reload. When EVERY gateway is
 // tripped the route face falls back to the full set (a working route
 // with an alarm beats no route at all).
@@ -199,21 +200,33 @@ func (b *Breaker) AllTripped(total int) bool {
 	return tripped >= total
 }
 
+// CalleeSide reports whether a final SIP code describes the CALLEE's or
+// the CALLER's doing rather than the carrier's: unknown number, no
+// pick-up, busy, declined, or the caller hanging up first. Such an
+// outcome is no evidence about the gateway either way — it is neither
+// a failure nor a success, and the breaker must not sample it (a
+// sample would also reset a failure streak).
+func CalleeSide(sipCode int) bool {
+	switch sipCode {
+	case 404, 480, 486, 487, 600, 603:
+		return true
+	}
+	return false
+}
+
 // Observe records one settled call outcome. gatewayID "" (registered
 // user termination, no carrier leg) is ignored. sipCode semantics:
-// 2xx answered = success; 404/486 = NOT counted (callee fault);
-// other 4xx/5xx/0-timeout = failure.
+// 2xx answered = success; callee- and caller-side codes (CalleeSide)
+// are NOT counted; other 4xx/5xx/6xx and 0 (no response) = failure.
 func (b *Breaker) Observe(gatewayID string, sipCode int, answered bool, release string) (from, to BreakerState, changed bool) {
 	if gatewayID == "" {
 		return "", "", false
 	}
+	if CalleeSide(sipCode) {
+		return "", "", false
+	}
 	success := answered && sipCode >= 200 && sipCode < 300
 	if !success {
-		// Callee-side faults are not gateway faults.
-		switch sipCode {
-		case 404, 486:
-			return "", "", false
-		}
 		// A normal release after a connected call is a success even
 		// when the final SIP code on the by-path is a 4xx.
 		if release == "normal" && answered {

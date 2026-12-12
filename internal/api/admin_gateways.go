@@ -8,7 +8,6 @@ import (
 	"strconv"
 
 	"github.com/gvos-io/gvos-core/internal/customerdomain/gateway"
-	"github.com/gvos-io/gvos-core/internal/shared/events"
 )
 
 func (s *Server) handleGatewaySet(w http.ResponseWriter, r *http.Request) {
@@ -21,7 +20,7 @@ func (s *Server) handleGatewaySet(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Gateways []gateway.Gateway `json:"gateways"`
-		RemoveID string            `json:"remove_id"`
+		RemoveID string            `json:"remove_id"` // deprecated: legacy body-flag, rejected below
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, 400, err.Error())
@@ -57,7 +56,7 @@ func (s *Server) handleGatewaySet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "replace", "gateway", "", current, req.Gateways)
-	s.emit(events.SubjectCfgReload, map[string]any{"entity": "gateway", "gateways": s.lcrGateways()})
+	s.emitGatewaySet()
 	writeJSON(w, 200, map[string]any{"gateways": len(req.Gateways)})
 }
 
@@ -157,7 +156,7 @@ func (s *Server) handleGatewayDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "remove", "gateway", id, map[string]any{"removed": 1}, nil)
-	s.emit(events.SubjectCfgReload, map[string]any{"entity": "gateway", "gateways": s.lcrGateways()})
+	s.emitGatewaySet()
 	writeJSON(w, 200, map[string]any{"removed": id})
 }
 
@@ -196,9 +195,7 @@ func (s *Server) handleGatewayUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "unlock", "gateway", id, map[string]any{"state": string(from)}, map[string]any{"state": string(to)})
 	// The route set changed: broadcast (half-open probes resume).
-	s.emit(events.SubjectCfgReload, map[string]any{
-		"entity": "gateway", "gateways": s.lcrGateways(),
-	})
+	s.emitGatewaySet()
 	writeJSON(w, 200, map[string]any{"gateway_id": id, "state": string(to)})
 }
 

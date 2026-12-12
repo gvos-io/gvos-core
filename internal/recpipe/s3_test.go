@@ -58,10 +58,10 @@ func TestS3BackendRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewS3: %v", err)
 	}
-	src := filepath.Join(t.TempDir(), "agent.mp3")
+	src := filepath.Join(t.TempDir(), "agent.wav")
 	os.WriteFile(src, []byte("recorded-audio-bytes"), 0o644)
 
-	key := "recordings/2026-11/call-9/agent.mp3"
+	key := "recordings/2026-11/call-9/agent.wav"
 	loc, err := m.Put(context.Background(), key, src)
 	if err != nil {
 		t.Fatalf("Put: %v", err)

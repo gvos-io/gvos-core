@@ -65,13 +65,13 @@ func main() {
 		fail(err)
 	}
 	defer os.RemoveAll(dir)
-	src := filepath.Join(dir, "agent.mp3")
+	src := filepath.Join(dir, "agent.wav")
 	payload := []byte("gvos-rustfs-verify-" + time.Now().Format(time.RFC3339Nano))
 	if err := os.WriteFile(src, payload, 0o644); err != nil {
 		fail(err)
 	}
 
-	key := fmt.Sprintf("recordings/verify/%d.mp3", time.Now().UnixNano())
+	key := fmt.Sprintf("recordings/verify/%d.wav", time.Now().UnixNano())
 	fmt.Printf("3) Put %s ... ", key)
 	loc, err := store.Put(context.Background(), key, src)
 	if err != nil {

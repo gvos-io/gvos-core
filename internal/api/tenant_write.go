@@ -7,9 +7,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +43,85 @@ func (s *Server) tenantScopedAccount(w http.ResponseWriter, tenantID, id string)
 		return nil, false
 	}
 	return acc, true
+}
+
+// liveBalance reads the balance call admission reserves against: the
+// Redis authority when attached, else the in-memory mirror. Never
+// accounts.credit — that column is a periodic snapshot.
+func (s *Server) liveBalance(ctx context.Context, id string) (money.Amount, error) {
+	if s.bal != nil {
+		bal, err := s.bal.Get(ctx, id)
+		if err != nil {
+			// Callers have already established the account exists, so
+			// this is the authority failing, never a missing account.
+			return 0, fmt.Errorf("%w: %w", account.ErrUnavailable, err)
+		}
+		return bal, nil
+	}
+	return account.Balance(s.store, id)
+}
+
+// transferDown is the ONE primitive that moves credit inside a tenant's
+// subtree (provisioning with initial_credit, top-up). The system that
+// answers call admission decides, and decides BOTH sides in the same
+// atomic step — a tenant reallocates credit, it never conjures it:
+//
+//	Redis attached → bal.Transfer, a single Lua tick.
+//	no Redis       → store.TransferCredit, under the store lock.
+//
+// PostgreSQL only records what the authority committed (RecordTransfer).
+// It used to be the other way round — PG "decided" first and Redis was
+// "mirrored" in two separate steps — so in PG mode every transfer failed
+// (a boolean bound where the balance belongs), and without PG a failed
+// second step left the tenant debited and the child not credited.
+//
+// Errors: account.ErrInsufficientBalance is the tenant's doing (403);
+// account.ErrNotSeeded / account.ErrUnavailable are platform faults
+// and must never be reported as "insufficient credit" (503).
+func (s *Server) transferDown(ctx context.Context, fromID, toID string, amt money.Amount, operator string) (money.Amount, money.Amount, error) {
+	if s.bal != nil {
+		fromBal, toBal, err := s.bal.Transfer(ctx, fromID, toID, amt)
+		if err != nil {
+			return 0, 0, err
+		}
+		if s.pg != nil {
+			if rerr := s.pg.RecordTransfer(ctx, fromID, toID, amt, fromBal, toBal, operator); rerr != nil {
+				// The authority has committed. Same discipline as the
+				// admin top-up write-back: loud, never a refusal — the
+				// hourly snapshot re-syncs the balances.
+				log.Printf("TRANSFER %s -> %s of %s NOT JOURNALED: %v", fromID, toID, amt, rerr)
+			}
+		}
+		// The mirror follows the authority's own post-movement numbers.
+		_ = s.store.SetCredit(fromID, fromBal)
+		_ = s.store.SetCredit(toID, toBal)
+		return fromBal, toBal, nil
+	}
+	fromBal, toBal, err := s.store.TransferCredit(fromID, toID, amt)
+	if err != nil {
+		return 0, 0, err
+	}
+	if s.pg != nil {
+		if rerr := s.pg.RecordTransfer(ctx, fromID, toID, amt, fromBal, toBal, operator); rerr != nil {
+			log.Printf("TRANSFER %s -> %s of %s NOT JOURNALED: %v", fromID, toID, amt, rerr)
+		}
+	}
+	return fromBal, toBal, nil
+}
+
+// writeTransferError answers a refused or failed transfer. Only a
+// genuine shortfall is the tenant's doing.
+func writeTransferError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, account.ErrInsufficientBalance):
+		httpErrorC(w, 403, "INSUFFICIENT_CREDIT", "tenant balance is below the requested amount")
+	case errors.Is(err, account.ErrNotSeeded), errors.Is(err, account.ErrUnavailable):
+		log.Printf("tenant transfer: balance authority: %v", err)
+		httpErrorC(w, 503, "AUTHORITY_UNAVAILABLE", "billing authority unavailable, retry shortly")
+	default:
+		log.Printf("tenant transfer failed: %v", err)
+		httpError(w, 500, err.Error())
+	}
 }
 
 // handleTenantTopUp serves POST /v1/tenant/accounts/{id}/topup
@@ -71,60 +154,23 @@ func (s *Server) handleTenantTopUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Affordability check against the live authority (PG path is
-	// transactional and re-checks under row lock).
-	tenantBal, _ := account.Balance(s.store, id.TenantID)
-	if s.bal != nil {
-		if b, berr := s.bal.Get(r.Context(), id.TenantID); berr == nil {
-			tenantBal = b
-		}
+	// Fail fast on the visible balance, with the numbers in the message.
+	// This is advisory: transferDown is what decides, atomically, against
+	// the authority at the moment of the move.
+	tenantBal, berr := s.liveBalance(r.Context(), id.TenantID)
+	if berr != nil {
+		writeTransferError(w, berr)
+		return
 	}
 	if tenantBal < deltaAmt {
 		httpErrorC(w, 403, "INSUFFICIENT_CREDIT", "tenant balance "+tenantBal.String()+" below delta "+deltaAmt.String())
 		return
 	}
 
-	var fromBal, toBal money.Amount
-	if s.pg != nil {
-		fromBal, toBal, err = s.pg.TransferCredit(r.Context(), id.TenantID, child.ID, deltaAmt, id.Prefix)
-		if err != nil {
-			log.Printf("tenant transfer %s -> %s failed: %v", id.TenantID, child.ID, err)
-			httpErrorC(w, 403, "INSUFFICIENT_CREDIT", "transfer rejected")
-			return
-		}
-	} else {
-		// Memory mode: two-sided mutation, mirror only.
-		if fromBal, err = s.store.AddCredit(id.TenantID, -deltaAmt); err != nil {
-			httpError(w, 500, err.Error())
-			return
-		}
-		if toBal, err = s.store.AddCredit(child.ID, deltaAmt); err != nil {
-			// Roll the tenant side back — never leave the pair split.
-			if _, rerr := s.store.AddCredit(id.TenantID, deltaAmt); rerr != nil {
-				log.Printf("tenant transfer rollback failed (%s): %v", id.TenantID, rerr)
-			}
-			httpError(w, 500, err.Error())
-			return
-		}
-	}
-	if s.bal != nil {
-		// Redis is the live authority: mirror both sides.
-		if fromBal, err = s.bal.IncrBy(r.Context(), id.TenantID, -deltaAmt); err != nil {
-			httpError(w, 500, err.Error())
-			return
-		}
-		if toBal, err = s.bal.IncrBy(r.Context(), child.ID, deltaAmt); err != nil {
-			httpError(w, 500, err.Error())
-			return
-		}
-		if s.pg != nil {
-			if werr := s.pg.WriteBalance(r.Context(), id.TenantID, fromBal); werr != nil {
-				log.Printf("tenant transfer write-back from: %v", werr)
-			}
-			if werr := s.pg.WriteBalance(r.Context(), child.ID, toBal); werr != nil {
-				log.Printf("tenant transfer write-back to: %v", werr)
-			}
-		}
+	fromBal, toBal, err := s.transferDown(r.Context(), id.TenantID, child.ID, deltaAmt, id.Prefix)
+	if err != nil {
+		writeTransferError(w, err)
+		return
 	}
 	reason := req.Reason
 	if reason == "" {
@@ -139,17 +185,104 @@ func (s *Server) handleTenantTopUp(w http.ResponseWriter, r *http.Request) {
 		"entity": "credit", "op": "topup", "account_id": child.ID, "credit": toBal,
 	})
 	rearmLowBalance(child.ID)
+	s.dropAccountIndex() // the list cache carries the mirror balance
 	writeJSON(w, 200, map[string]any{
 		"from_account_id": id.TenantID, "to_account_id": child.ID,
 		"delta": deltaAmt.String(), "from_balance": fromBal, "to_balance": toBal,
 	})
 }
 
+// usernameTaken reports whether some account already answers to
+// username. PG backs this with UNIQUE (tenant_id, username); memory
+// mode has no constraint behind it, so the index and the records are
+// read directly — a tenant re-using another account's SIP identity
+// would redirect that user's calls to the new child. The identity is
+// the username, or the id where memory mode uses it as one ("1000" is
+// both the demo user's SIP username and its id).
+func (s *Server) usernameTaken(username string) bool {
+	s.cfgMu.RLock()
+	_, taken := s.userIndex[username]
+	s.cfgMu.RUnlock()
+	if taken {
+		return true
+	}
+	if _, err := s.store.Get(username); err == nil {
+		return true
+	}
+	return s.store.HasUsername(username)
+}
+
+// claimUsername reserves username for id under the index lock. False
+// when a concurrent create claimed it first (memory mode has no unique
+// constraint to arbitrate).
+func (s *Server) claimUsername(username, id string) bool {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.userIndex != nil {
+		if _, taken := s.userIndex[username]; taken {
+			return false
+		}
+		s.userIndex[username] = id
+	}
+	return true
+}
+
+// tenantMayUseRateGroup reports whether a tenant may put a child on the
+// named book. Rate groups are admin-defined and owned by a tenant: a
+// tenant prices its subtree off its own books only. Memory mode knows
+// nothing of ownership and checks the loaded tables — an unknown name
+// must be refused HERE, because at call time it is silently priced off
+// the default book. Fails closed: an unchecked name is never stored.
+func (s *Server) tenantMayUseRateGroup(ctx context.Context, name, tenantRootID string) bool {
+	if s.pg != nil {
+		ok, err := s.pg.RateGroupAvailableTo(ctx, name, tenantRootID)
+		if err != nil {
+			log.Printf("rate group %q lookup failed: %v", name, err)
+			return false
+		}
+		return ok
+	}
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if tbl, ok := s.rateTables[name]; ok && tbl != nil {
+		return true
+	}
+	return name == "demo" && s.rates != nil
+}
+
+// undoProvision removes a child whose provisioning did not complete
+// (the authority refused or was unreachable after the row existed).
+// Without it a refused request leaves the username taken, and the
+// tenant's retry with a smaller amount answers 409.
+func (s *Server) undoProvision(childID, username, parentID string) {
+	s.store.Delete(childID)
+	s.cfgMu.Lock()
+	if s.userIndex != nil && s.userIndex[username] == childID {
+		delete(s.userIndex, username)
+	}
+	s.cfgMu.Unlock()
+	s.dropAccountIndex()
+	s.dropTenantSet()
+	// Never funded (or already unwound): the authority key is empty and
+	// the PG row carries no credit and no ledger history.
+	if s.bal != nil {
+		if err := s.bal.Discard(context.Background(), childID); err != nil {
+			log.Printf("provision undo %s: authority key not discarded: %v", childID, err)
+		}
+	}
+	if s.pg != nil {
+		if n, err := s.pg.RemoveUnfundedChild(context.Background(), childID, parentID); err != nil || n != 1 {
+			log.Printf("provision undo %s: rows removed=%d err=%v (an unfunded child row may remain)", childID, n, err)
+		}
+	}
+}
+
 // handleTenantAccountCreate serves POST /v1/tenant/accounts
 // {"username","name","rate_group"?,"initial_credit"?}: the tenant
 // provisions a child under itself. initial_credit (optional) is
 // allocated from the tenant's own balance via the transfer primitive —
-// not created from nothing. rate_group defaults to the tenant's own.
+// not created from nothing, and an unaffordable amount creates nothing
+// at all. rate_group defaults to the tenant's own.
 func (s *Server) handleTenantAccountCreate(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireTenant(w, r)
 	if !ok {
@@ -174,9 +307,16 @@ func (s *Server) handleTenantAccountCreate(w http.ResponseWriter, r *http.Reques
 		httpErrorC(w, 400, "BAD_REQUEST", "username required")
 		return
 	}
+	if s.usernameTaken(req.Username) {
+		httpErrorC(w, 409, "DUPLICATE", "username already exists")
+		return
+	}
 	rateGroup := req.RateGroup
 	if rateGroup == "" {
 		rateGroup = tenantAcc.RateGroup // inherit the reseller's own book
+	} else if !s.tenantMayUseRateGroup(r.Context(), rateGroup, id.TenantID) {
+		httpErrorC(w, 400, "BAD_REQUEST", "unknown rate group "+rateGroup)
+		return
 	}
 	creditAmt, err := money.FromYuan(req.InitialCredit)
 	if err != nil {
@@ -187,11 +327,26 @@ func (s *Server) handleTenantAccountCreate(w http.ResponseWriter, r *http.Reques
 		httpErrorC(w, 400, "BAD_REQUEST", "initial_credit must be >= 0")
 		return
 	}
+	// Refuse an unaffordable allocation before anything is created.
+	// Advisory like the top-up check: transferDown decides atomically.
+	if creditAmt > 0 {
+		bal, berr := s.liveBalance(r.Context(), id.TenantID)
+		if berr != nil {
+			writeTransferError(w, berr)
+			return
+		}
+		if bal < creditAmt {
+			httpErrorC(w, 403, "INSUFFICIENT_CREDIT", "tenant balance "+bal.String()+" below initial_credit "+creditAmt.String())
+			return
+		}
+	}
 
 	sipPass := genSIPPassword(12)
 	ha1 := computeHA1(req.Username, "gvos.local", sipPass)
 	var childID string
 	if s.pg != nil {
+		// The row is created unfunded; the allocation below is a
+		// transfer like any other and lands on an existing balance.
 		childID, err = s.pg.CreateAccountWithHA1(r.Context(), demoTenant, id.TenantID,
 			req.Name, req.Username, ha1, rateGroup, false, 0)
 		if err != nil {
@@ -204,7 +359,14 @@ func (s *Server) handleTenantAccountCreate(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	} else {
-		childID = "acc-" + req.Username + "-" + time.Now().Format("150405")
+		// UnixNano, as the admin path does: the HHMMSS form gave two
+		// same-second creates of one username the same id.
+		childID = "acc-" + req.Username + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	if !s.claimUsername(req.Username, childID) {
+		s.undoProvision(childID, req.Username, id.TenantID)
+		httpErrorC(w, 409, "DUPLICATE", "username already exists")
+		return
 	}
 	child := &account.Account{
 		ID: childID, ParentID: id.TenantID, Name: req.Name, Username: req.Username,
@@ -214,49 +376,33 @@ func (s *Server) handleTenantAccountCreate(w http.ResponseWriter, r *http.Reques
 		httpError(w, 500, err.Error())
 		return
 	}
-	s.cfgMu.Lock()
-	if s.userIndex != nil {
-		s.userIndex[req.Username] = childID
-	}
-	s.cfgMu.Unlock()
+	s.dropAccountIndex()
 	s.dropTenantSet() // subtree membership changed
 
-	// Initial allocation rides the same transfer primitive (checked,
-	// journaled) — the child never receives credit from nothing.
+	// The authority must hold a key for the child before it can hold
+	// money — or refuse a call with a clean 403 instead of a platform
+	// 503. A child that was never seeded answered AUTHORITY_UNAVAILABLE
+	// while the tenant had paid for its allocation.
+	if s.bal != nil {
+		if serr := s.bal.SeedOne(r.Context(), childID, 0); serr != nil {
+			log.Printf("tenant provision %s: authority seed: %v", childID, serr)
+			s.undoProvision(childID, req.Username, id.TenantID)
+			httpErrorC(w, 503, "AUTHORITY_UNAVAILABLE", "billing authority unavailable, retry shortly")
+			return
+		}
+	}
 	var fromBal, toBal money.Amount
 	if creditAmt > 0 {
-		if s.pg != nil {
-			fromBal, toBal, err = s.pg.TransferCredit(r.Context(), id.TenantID, childID, creditAmt, id.Prefix)
-			if err != nil {
-				log.Printf("tenant initial allocation %s -> %s failed: %v", id.TenantID, childID, err)
-				httpErrorC(w, 403, "INSUFFICIENT_CREDIT", "account created, but initial allocation rejected (tenant balance insufficient)")
-				return
-			}
-		} else {
-			if fromBal, err = s.store.AddCredit(id.TenantID, -creditAmt); err == nil {
-				if toBal, err = s.store.AddCredit(childID, creditAmt); err != nil {
-					if _, rerr := s.store.AddCredit(id.TenantID, creditAmt); rerr != nil {
-						log.Printf("tenant initial allocation rollback failed: %v", rerr)
-					}
-				}
-			}
-			if err != nil {
-				httpError(w, 500, err.Error())
-				return
-			}
-		}
-		if s.bal != nil {
-			if _, ierr := s.bal.IncrBy(r.Context(), id.TenantID, -creditAmt); ierr == nil {
-				if _, ierr2 := s.bal.IncrBy(r.Context(), childID, creditAmt); ierr2 == nil {
-					if s.pg != nil {
-						_ = s.pg.WriteBalance(r.Context(), childID, toBal)
-					}
-				}
-			}
+		fromBal, toBal, err = s.transferDown(r.Context(), id.TenantID, childID, creditAmt, id.Prefix)
+		if err != nil {
+			s.undoProvision(childID, req.Username, id.TenantID)
+			writeTransferError(w, err)
+			return
 		}
 	}
 	s.audit(r, "create", "account", childID, nil,
-		map[string]any{"username": req.Username, "parent": id.TenantID, "initial_credit": req.InitialCredit})
+		map[string]any{"username": req.Username, "parent": id.TenantID, "initial_credit": creditAmt.String(),
+			"from_balance": fromBal.String(), "to_balance": toBal.String()})
 	s.emit(events.SubjectCfgReload, map[string]any{
 		"entity": "account", "op": "create",
 		"account": map[string]any{

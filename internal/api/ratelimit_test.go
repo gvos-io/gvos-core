@@ -3,6 +3,8 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+
+	"github.com/gvos-io/gvos-core/internal/shared/acl"
 	"testing"
 	"time"
 )
@@ -111,23 +113,95 @@ func TestRateLimitSkipsSignalingPlane(t *testing.T) {
 	}
 }
 
-// Keying: two callers with different bearer tokens get independent
-// buckets; a caller without a token is keyed by IP.
+// Keying: two callers with different KNOWN bearer tokens get
+// independent buckets; unknown tokens and tokenless callers share the
+// source-IP bucket (rotating random bearer values must not mint fresh
+// buckets — TestRateLimitRotatingBearerDoesNotBypass).
 func TestClientKeyBearerSeparation(t *testing.T) {
+	s := NewServer()
+	keyA := issueKey(s, acl.RoleAdmin, demoTenant)
+	keyB := issueKey(s, acl.RoleAdmin, demoTenant)
 	mk := func(tok string) *http.Request {
 		req := httptest.NewRequest("GET", "/v1/admin/rates", nil)
+		req.RemoteAddr = "10.9.9.4:1234"
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 		return req
 	}
-	if clientKey(mk("gvos_admin_aaaa")) == clientKey(mk("gvos_admin_bbbb")) {
-		t.Fatal("different bearer tokens share one bucket")
+	if s.clientKey(mk(keyA)) == s.clientKey(mk(keyB)) {
+		t.Fatal("different known bearer tokens share one bucket")
 	}
-	if clientKey(mk("gvos_admin_aaaa")) != clientKey(mk("gvos_admin_aaaa")) {
+	if s.clientKey(mk(keyA)) != s.clientKey(mk(keyA)) {
 		t.Fatal("same bearer token must map to one stable bucket")
 	}
-	if clientKey(mk("")) != clientKey(mk("")) {
+	if s.clientKey(mk("")) != s.clientKey(mk("")) {
 		t.Fatal("tokenless callers must share the IP bucket")
+	}
+	// Unknown tokens fall back to the IP bucket — the same bucket a
+	// tokenless caller from that IP gets.
+	if s.clientKey(mk("gvos_admin_unknown")) != s.clientKey(mk("")) {
+		t.Fatal("unknown bearer token must fall back to the IP bucket")
+	}
+}
+
+// Rotating random bearer values must not bypass the per-IP bucket.
+// Each unknown token used to mint a fresh full-burst bucket, so an
+// attacker got unlimited attempts AND unbounded bucket-map growth.
+func TestRateLimitRotatingBearerDoesNotBypass(t *testing.T) {
+	t.Setenv("GVOS_RATE_BURST", "3")
+	t.Setenv("GVOS_RATE_RPS", "1")
+	s := NewServer()
+	h := s.MuxForTest()
+	limited := false
+	for i := 0; i < 12; i++ {
+		req := httptest.NewRequest("GET", "/v1/admin/rates", nil)
+		req.RemoteAddr = "10.9.9.6:1234"
+		req.Header.Set("Authorization", "Bearer gvos_admin_random"+itoa(i))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatal("12 requests with 12 different unknown bearer tokens all passed: rotating tokens bypasses the per-IP limit")
+	}
+}
+
+// A KNOWN key keeps its own bucket (the documented per-key isolation),
+// and exhausting one key's bucket does not starve another key.
+func TestRateLimitKnownKeysKeepOwnBuckets(t *testing.T) {
+	t.Setenv("GVOS_RATE_BURST", "3")
+	t.Setenv("GVOS_RATE_RPS", "1")
+	s := NewServer()
+	h := s.MuxForTest()
+	keyA := issueKey(s, acl.RoleAdmin, demoTenant)
+	keyB := issueKey(s, acl.RoleAdmin, demoTenant)
+	probe := func(tok string) int {
+		req := httptest.NewRequest("GET", "/v1/admin/rates", nil)
+		req.RemoteAddr = "10.9.9.5:1234"
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// Exhaust key A's bucket.
+	limited := false
+	for i := 0; i < 8; i++ {
+		if probe(keyA) == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatal("known key A was never rate-limited")
+	}
+	// Key B still has its own full bucket.
+	if c := probe(keyB); c == http.StatusTooManyRequests {
+		t.Fatal("key B shares key A's exhausted bucket")
 	}
 }

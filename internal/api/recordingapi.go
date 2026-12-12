@@ -54,7 +54,7 @@ func (s *Server) handleRecordingList(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleRecordingPlay serves GET /v1/recording/{call_id}/{track}:
-// LocalFS streams MP3; S3 backends 302 to a presigned URL.
+// LocalFS streams WAV; S3 backends 302 to a presigned URL.
 func (s *Server) handleRecordingPlay(w http.ResponseWriter, r *http.Request) {
 	callID := r.PathValue("call_id")
 	if !s.authorizeRecordingRead(w, r, callID) {
@@ -100,8 +100,8 @@ func (s *Server) handleRecordingPlay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer f.Close()
-		w.Header().Set("Content-Type", "audio/mpeg")
-		w.Header().Set("Content-Disposition", `inline; filename="`+callID+`-`+track+`.mp3"`)
+		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Content-Disposition", `inline; filename="`+callID+`-`+track+`.wav"`)
 		st, _ := f.Stat()
 		http.ServeContent(w, r, "", st.ModTime(), f)
 		return

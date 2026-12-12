@@ -4,11 +4,11 @@
 // the SIP signaling toward the edge; billing/settlement ride the
 // INVITEs the edge sees through the normal faces.
 //
-//   GVOS_ORIG_NATS_URL      NATS endpoint (default nats://127.0.0.1:4222)
-//   GVOS_ORIG_SIP_ADDR      edge host:port (required)
-//   GVOS_ORIG_SIP_HOST      announced Via/Contact host (default 127.0.0.1)
-//   GVOS_ORIG_SIP_PORT      local UDP port (default 5070)
-//   GVOS_ORIG_REALM         SIP domain (default gvos.local)
+//	GVOS_ORIG_NATS_URL      NATS endpoint (default nats://127.0.0.1:4222)
+//	GVOS_ORIG_SIP_ADDR      edge host:port (required)
+//	GVOS_ORIG_SIP_HOST      announced Via/Contact host (default 127.0.0.1)
+//	GVOS_ORIG_SIP_PORT      local UDP port (default 5070)
+//	GVOS_ORIG_REALM         SIP domain (default gvos.local)
 package main
 
 import (

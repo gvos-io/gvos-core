@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -47,8 +48,8 @@ func contractFixtures() []fixture {
 			}},
 		}},
 		{"gvos.recording.completed", map[string]any{
-			"call_id": "c-1", "track": "agent", "object_key": "recordings/x/agent.mp3",
-			"backend": "local", "size_bytes": 12345, "format": "mp3",
+			"call_id": "c-1", "track": "agent", "object_key": "recordings/x/agent.wav",
+			"backend": "local", "size_bytes": 12345, "format": "wav",
 		}},
 	}
 }
@@ -83,8 +84,33 @@ func TestPayloadContractFixtures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: golden missing (run with UPDATE_CONTRACT=1 to seed): %v", f.Subject, err)
 		}
-		if string(want) != string(nb) {
+		// The comparison is line-ending agnostic: the golden files are LF
+		// in the index, but a Windows checkout with core.autocrlf=true
+		// materialises them as CRLF, and a byte-for-byte compare then
+		// reports "drift" for every fixture on a fresh clone.
+		if normEOL(want) != string(nb) {
 			t.Errorf("%s payload drift:\n--- golden ---\n%s\n--- current ---\n%s\n(update fixture only with a consumer-aware review)", f.Subject, want, nb)
+		}
+	}
+}
+
+// normEOL folds CRLF to LF so the golden compare holds on any checkout.
+func normEOL(b []byte) string {
+	return strings.ReplaceAll(string(b), "\r\n", "\n")
+}
+
+// TestGoldenFixturesAreLF guards the goldens themselves: a fixture
+// saved with CRLF (a Windows editor) still compares equal thanks to
+// normEOL, but the file in the index must stay LF so every platform
+// shares one byte sequence.
+func TestGoldenFixturesAreLF(t *testing.T) {
+	for _, f := range contractFixtures() {
+		b, err := os.ReadFile(filepath.Join("testdata", "contract", f.Subject+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.ContainsRune(string(b), '\r') {
+			t.Errorf("%s: golden fixture contains CR (save with LF line endings)", f.Subject)
 		}
 	}
 }

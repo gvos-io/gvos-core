@@ -222,9 +222,10 @@ services:
     restart: unless-stopped
 
   # Transcoding daemon (R1, recording-oss-upgrade-plan): consumes the
-  # rtpengine DUX spool and emits MP3 per SSRC. Opt-in via
+  # rtpengine DUX spool and emits WAV per SSRC. Opt-in via
   # `--profile recording` — the spool consumer format issue recorded in
   # the plan §R0 makes this experimental until the verification batch.
+  # Early stage is WAV only (no MP3 encode).
   # Object storage for recordings (S3-compatible): local RustFS mirrors
   # production aliyun-OSS S3 mode. Same recording profile. App talks via
   # GVOS_RECORDING_S3_* (S3 SDK / minio-go against the API on :9000).
@@ -271,8 +272,7 @@ services:
       - "--spool-dir=/recording"
       - "--output-dir=/output"
       - "--output-storage=file"
-      - "--output-format=mp3"
-      - "--mp3-bitrate=64000"
+      - "--output-format=wav"
       - "--output-single"
       - "--output-pattern=%c-%t"
     volumes:

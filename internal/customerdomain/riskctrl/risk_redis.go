@@ -118,15 +118,26 @@ func (r *RiskR) CostDayTryAdd(ctx context.Context, day int64, account string, am
 	return admitted == 1, money.Amount(tot), nil
 }
 
-// CostDaySub reconciles down at settlement (actual < est).
+// costDayAdjustScript applies a signed delta (positive amt lowers the
+// counter) and clamps at zero. A release of an estimate that was never
+// reserved, or a double settle, must not drive the day accumulator
+// negative and then block the account for the rest of the TTL.
+var costDayAdjustScript = rds.NewScript(`
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+local nxt = cur - tonumber(ARGV[1])
+if nxt < 0 then nxt = 0 end
+redis.call('SET', KEYS[1], nxt)
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return nxt
+`)
+
+// CostDaySub reconciles the day accumulator by a signed amount
+// (positive lowers it: actual < estimate). The result is clamped at 0.
 func (r *RiskR) CostDaySub(ctx context.Context, day int64, account string, amt money.Amount) error {
 	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
 	defer cancel()
-	k := costDayKey(day, account)
-	pipe := r.rdb.Raw().Pipeline()
-	pipe.IncrBy(ctx, k, -int64(amt))
-	pipe.Expire(ctx, k, costDayTTL)
-	_, err := pipe.Exec(ctx)
+	_, err := costDayAdjustScript.Run(ctx, r.rdb, []string{costDayKey(day, account)},
+		int64(amt), int(costDayTTL/time.Second))
 	return err
 }
 

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -236,7 +237,13 @@ func (d *Deliverer) deliverOnce(ctx context.Context, sub Subscription, subject s
 	if err != nil {
 		return DeliverResult{Err: err.Error()}
 	}
-	defer resp.Body.Close()
+	// Drain (bounded) before closing so the keep-alive connection is
+	// reused — a retry schedule against one endpoint must not pay a
+	// fresh TCP+TLS handshake per attempt.
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return DeliverResult{OK: true, Status: resp.StatusCode}
 	}
@@ -315,31 +322,96 @@ type Dispatcher struct {
 	mu     sync.RWMutex
 	subs   []Subscription
 	seq    map[string]int64 // per-subscription contract seq (Envelope.Seq)
+	queues map[string]*subQueue
 	d      *Deliverer
 	ctx    context.Context
 	events chan eventJob
 	logger DeliveryLogger
 }
 
+// subQueueLen bounds one subscription's delivery backlog. A dead
+// endpoint plus a busy call plane used to mean one sleeping goroutine
+// per (event × subscription) — each riding the full retry schedule
+// (~8.6h by default), so memory grew without limit. The queue caps the
+// backlog; over the cap events are dropped with a log line (the
+// observability-tier contract) and the resulting seq gap is exactly
+// what consumers use to detect missed events.
+const subQueueLen = 128
+
+// subQueue serializes one subscription's deliveries: a single worker
+// draining a bounded FIFO. Serial delivery also keeps per-subscription
+// order equal to seq order — the old per-event goroutines could
+// deliver seq 5 before seq 4.
+type subQueue struct {
+	jobs chan func()
+	stop chan struct{}
+	once sync.Once
+}
+
+func (q *subQueue) close() { q.once.Do(func() { close(q.stop) }) }
+
 // SetDeliveryLogger attaches optional PG (or other) delivery logging.
 func (dsp *Dispatcher) SetDeliveryLogger(l DeliveryLogger) {
 	dsp.logger = l
 }
 
-// NewDispatcher wires the fan-out loop (buffered jobs; delivery runs
-// in its own goroutine per event so the NATS consumer never blocks).
+// NewDispatcher wires the fan-out loop (buffered jobs; each
+// subscription delivers through its own bounded serial queue so the
+// NATS consumer never blocks and a dead endpoint never grows the
+// goroutine count).
 func NewDispatcher(ctx context.Context, d *Deliverer) *Dispatcher {
-	dsp := &Dispatcher{d: d, ctx: ctx, seq: map[string]int64{}, events: make(chan eventJob, 256)}
+	dsp := &Dispatcher{d: d, ctx: ctx, seq: map[string]int64{}, queues: map[string]*subQueue{}, events: make(chan eventJob, 256)}
 	go dsp.loop()
 	return dsp
 }
 
 // SetSubscriptions atomically replaces the active set (admin CRUD
-// path refreshes this).
+// path refreshes this). Queues of removed subscriptions are stopped.
 func (dsp *Dispatcher) SetSubscriptions(subs []Subscription) {
 	dsp.mu.Lock()
 	dsp.subs = subs
+	alive := make(map[string]bool, len(subs))
+	for _, s := range subs {
+		alive[s.ID] = true
+	}
+	for id, q := range dsp.queues {
+		if !alive[id] {
+			q.close()
+			delete(dsp.queues, id)
+			delete(dsp.seq, id)
+		}
+	}
 	dsp.mu.Unlock()
+}
+
+// queueFor returns (creating on first use) the subscription's queue.
+// Caller holds dsp.mu for writing.
+func (dsp *Dispatcher) queueFor(subID string) *subQueue {
+	if dsp.queues == nil {
+		dsp.queues = map[string]*subQueue{}
+	}
+	q, ok := dsp.queues[subID]
+	if !ok {
+		q = &subQueue{jobs: make(chan func(), subQueueLen), stop: make(chan struct{})}
+		dsp.queues[subID] = q
+		go dsp.runQueue(q)
+	}
+	return q
+}
+
+// runQueue drains one subscription's backlog until the dispatcher or
+// the subscription ends.
+func (dsp *Dispatcher) runQueue(q *subQueue) {
+	for {
+		select {
+		case <-dsp.ctx.Done():
+			return
+		case <-q.stop:
+			return
+		case fn := <-q.jobs:
+			fn()
+		}
+	}
 }
 
 // Publish queues one event for fan-out (non-blocking; a full queue
@@ -385,10 +457,9 @@ func (dsp *Dispatcher) loop() {
 		case <-dsp.ctx.Done():
 			return
 		case job := <-dsp.events:
-			dsp.mu.RLock()
-			subs := dsp.subs
-			dsp.mu.RUnlock()
 			env, isEnv := job.payload.(envelopeJob)
+			dsp.mu.Lock()
+			subs := dsp.subs
 			for i := range subs {
 				sub := subs[i]
 				if !visibleTo(sub, job.owners) {
@@ -403,17 +474,27 @@ func (dsp *Dispatcher) loop() {
 				}
 				// Per-subscription monotonic seq (contract: gaps = missed
 				// events; redeliveries repeat the same seq). Assigned here
-				// under the loop so ordering follows event arrival.
-				dsp.mu.Lock()
+				// under the loop so ordering follows event arrival — and
+				// the queue below preserves that order end to end.
 				dsp.seq[sub.ID]++
 				seq := dsp.seq[sub.ID]
-				dsp.mu.Unlock()
+				q := dsp.queueFor(sub.ID)
+				var fn func()
 				if isEnv {
-					go dsp.deliverEnvelope(sub, env.Event, envelopeTenant(env, sub), seq, env.Data)
+					sub, env, seq := sub, env, seq
+					fn = func() { dsp.deliverEnvelope(sub, env.Event, envelopeTenant(env, sub), seq, env.Data) }
 				} else {
-					go dsp.deliverLogged(sub, job.subject, seq, job.payload)
+					sub, seq := sub, seq
+					fn = func() { dsp.deliverLogged(sub, job.subject, seq, job.payload) }
+				}
+				select {
+				case q.jobs <- fn:
+				default:
+					log.Printf("webhook backlog for %s full (%d), event %s seq %d dropped (observability tier)",
+						sub.URL, subQueueLen, want, seq)
 				}
 			}
+			dsp.mu.Unlock()
 		}
 	}
 }
@@ -512,7 +593,11 @@ func (dsp *Dispatcher) deliverEnvelope(sub Subscription, event, tenant string, s
 		log.Printf("webhook %s envelope marshal: %v", sub.URL, err)
 		return
 	}
-	for attempt := 1; attempt <= len(Backoff); attempt++ {
+	// One snapshot of the schedule for the whole retry loop: reading
+	// the live slice per attempt both raced SetBackoff and could
+	// change the attempt count mid-delivery.
+	schedule := currentBackoff()
+	for attempt := 1; attempt <= len(schedule); attempt++ {
 		res := dsp.d.deliverOnce(dsp.ctx, sub, event, body)
 		if res.OK {
 			return

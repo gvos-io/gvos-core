@@ -19,6 +19,7 @@ import (
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
 	"github.com/gvos-io/gvos-core/internal/callcore"
 	"github.com/gvos-io/gvos-core/internal/customerdomain/did"
+	"github.com/gvos-io/gvos-core/internal/customerdomain/gateway"
 	"github.com/gvos-io/gvos-core/internal/shared/events"
 )
 
@@ -189,9 +190,19 @@ func (s *Server) callStart(req callStartReq) (int, any) {
 			"account": accID, "username": username, "rule_id": h.RuleID, "reason": h.Reason, "to": actualDest,
 		})
 	}
-	if err := s.calls.StartDialogOpts(req.CallID, accID, req.FromTag, actualDest, entry, 60, s.recordEnabled, callcore.CallOpts{
+	opts := callcore.CallOpts{
 		Direction: req.Direction, // callcore normalizes "inbound" -> "in"
-	}); err != nil {
+	}
+	if req.Direction == "inbound" && inbound.DestinationType == did.DestExternal {
+		if gw, ok := s.gws.PickForDest(inbound.Destination); ok {
+			opts.GatewayID = gw.ID
+		}
+	}
+	if err := s.calls.StartDialogOpts(req.CallID, accID, req.FromTag, actualDest, entry, 60, s.recordEnabled, opts); err != nil {
+		// CheckCall already reserved the 60s estimate. A rejected
+		// start must give it back — against the day that holds the
+		// reservation, not the settle instant's day.
+		s.risk.SettleCostOn(accID, now, estCost, 0)
 		// Insufficient balance is a 403 for the caller; account limits
 		// are a 429 (retry later); unknown account a 404.
 		var limit *callcore.ErrLimit
@@ -242,10 +253,12 @@ func (s *Server) callStart(req callStartReq) (int, any) {
 		case did.DestExternal:
 			// Second leg out via the carrier: the destination rides
 			// rewrite_dest AND the gateway is pre-picked (per-dest LCR,
-			// replacing the global best-index approximation).
+			// replacing the global best-index approximation). The same
+			// id was stored on the call before the lock, so the CDR
+			// and the breaker see it even when the edge omits it.
 			answer["rewrite_dest"] = inbound.Destination
-			if gw, ok := s.gws.PickForDest(inbound.Destination); ok {
-				answer["gw_id"] = gw.ID
+			if opts.GatewayID != "" {
+				answer["gw_id"] = opts.GatewayID
 			}
 			// No gateway serves this prefix: the edge falls back to
 			// global GW_DISPATCH, which 503s when the table is empty.
@@ -299,8 +312,9 @@ type callEndReq struct {
 	AnswerTsMs int64  `json:"answer_ts"`   // epoch-ms of the 200 answer (0 = unanswered)
 	PDDMs      int    `json:"pdd_ms"`      // post-dial delay measured by Kamailio
 	SIPCode    int    `json:"sip_code"`
-	Release    string `json:"release"` // normal | balance-exhausted | ...
-	QoS        string `json:"qos"`     // rtpengine $rtpstat text (U6)
+	Release    string `json:"release"`    // normal | balance-exhausted | ...
+	QoS        string `json:"qos"`        // rtpengine $rtpstat text (U6)
+	GatewayID  string `json:"gateway_id"` // carrier leg chosen by the edge (meta gw:<ci>)
 }
 
 // maxInMemoryCDRs caps the recent-CDR ring: the CDR list API is a
@@ -355,6 +369,18 @@ func (s *Server) callEnd(ctx context.Context, req callEndReq) (int, any) {
 	if err != nil {
 		return 404, map[string]errorEnvelope{"error": {Code: "NOT_FOUND", Message: err.Error()}}
 	}
+	s.finishCDR(ctx, cdr, req)
+	return 200, cdr
+}
+
+// finishCDR is everything after the balance move: package refund,
+// fraud reconcile, breaker sample, ring, bus, and PG. The zombie
+// sweeper and the orphan-ledger sweeper call it too — End alone
+// updates Redis and then used to drop the CDR on the floor.
+func (s *Server) finishCDR(ctx context.Context, cdr *callcore.CDR, req callEndReq) {
+	if req.GatewayID != "" {
+		cdr.GatewayID = req.GatewayID
+	}
 	// Subscription package: free allowance first, then discount on the
 	// billable remainder. End() already charged list price — refund the
 	// gap so Redis/memory authority matches the CDR/ledger amount.
@@ -388,13 +414,19 @@ func (s *Server) callEnd(ctx context.Context, req callEndReq) (int, any) {
 
 	// Fraud engine settlement: reconcile the daily cost accumulation
 	// with the actual CDR cost (EstCost is the same 60s lock basis
-	// reserved at CheckCall/Start).
-	s.risk.SettleCost(cdr.AccountID, cdr.EstCost, cdr.Cost)
+	// reserved at CheckCall/Start) — against the START day's bucket:
+	// a call admitted before midnight and settled after it must not
+	// leave the estimate stranded on the start day and an adjustment
+	// on a day it never used.
+	s.risk.SettleCostOn(cdr.AccountID, cdr.StartTime, cdr.EstCost, cdr.Cost)
 	// Low-balance watch (best-effort, deduped): settlement is where
 	// balances dip below thresholds.
 	s.publishLowBalance(cdr.AccountID)
 	// Media plane: close the call's stream (subscribers drop, final
 	// stats reported for the RTT budget audit).
+	if req.CallID == "" {
+		req.CallID = cdr.CallID
+	}
 	if st, ok := s.media.Close(req.CallID); ok && st.UplinkChunks+st.DownlinkChunks > 0 {
 		log.Printf("MEDIA call=%s up=%d down=%d maxRTT=%dms", req.CallID,
 			st.UplinkChunks, st.DownlinkChunks, st.MaxRTTMs)
@@ -408,27 +440,58 @@ func (s *Server) callEnd(ctx context.Context, req callEndReq) (int, any) {
 	if req.SIPCode > 0 {
 		cdr.SIPCode = req.SIPCode
 	}
-	if req.Release != "" {
+	// The edge's BYE path can only say "normal" (answered) or
+	// "no-answer" (not) — that is its whole vocabulary. A release
+	// reason core recorded itself (balance-exhausted, zombie-timeout,
+	// undercollected, remote-settle) is WHY THE PLATFORM ended the
+	// call and is the audit trail: the edge's generic label must not
+	// mask it. The edge fills the reason only when core recorded none.
+	if req.Release != "" && !callcore.IsCoreRelease(cdr.Release) {
 		cdr.Release = req.Release
 	}
 	if req.QoS != "" {
 		cdr.Mos, cdr.JitterMs, cdr.PacketLoss = callcore.ParseRTPStat(req.QoS)
 	}
+	s.observeBreaker(cdr)
 	s.storeCdr(cdr)
-	// Event bus: the fully-stamped CDR fans out in both modes (the
-	// in-memory demo is a valid publisher target for downstream tests).
-	s.emit(events.SubjectCDRCompleted, cdr)
-	if s.pg != nil && !s.asyncCdr {
-		// Fallback direct write (bus off or consumer unavailable).
-		// With the CDRW worker active, persistence is event-driven:
-		// the consumer owns this write and redelivers on failure.
+	// Non-blocking enqueue. A full pump used to stall the billing
+	// answer for 5s and then drop the event — with asyncCdr that drop
+	// was the only PG write. Direct persist is idempotent with the
+	// consumer (uq_cdr_call).
+	queued := false
+	if s.events != nil {
+		queued = s.events.Enqueue(events.SubjectCDRCompleted, cdr)
+	}
+	if s.pg != nil && (!s.asyncCdr || !queued) {
 		if err := s.persistSettlement(ctx, cdr); err != nil {
 			log.Printf("settlement persist failed (call %s): %v", cdr.CallID, err)
 		}
 	}
-	mCallsEnded.Inc(1)
-	// Origination lifecycle: a platform-dialed call ends here too
-	// (reason rides the CDR release).
 	s.advanceOrigination(req.CallID, origEnded, cdr.Release)
-	return 200, cdr
+	mCallsEnded.Inc(1)
+}
+
+// observeBreaker feeds one settled outcome into the gateway breaker.
+// The edge labels EVERY call that never connected "no-answer", a
+// carrier that rejects each INVITE with 503 included, so the label
+// cannot be the filter it used to be: gateway failures on unanswered
+// calls never reached the breaker, and a dead carrier kept its route
+// priority forever. What decides is the SIP code — callee- and
+// caller-side outcomes are not the carrier's doing, and 408 is
+// indistinguishable here between a callee ringing out and a gateway
+// that never answered (fr_inv vs fr timeout both surface as 408).
+// A lost BYE (zombie sweep) says nothing about the carrier either.
+// The breaker itself announces state changes (its transition callback).
+func (s *Server) observeBreaker(cdr *callcore.CDR) {
+	if s.gwBreaker == nil || cdr == nil || cdr.GatewayID == "" {
+		return
+	}
+	answered := cdr.Duration > 0 || !cdr.AnswerTime.IsZero()
+	if !answered && (gateway.CalleeSide(cdr.SIPCode) || cdr.SIPCode == 408) {
+		return
+	}
+	if cdr.Release == "zombie-timeout" {
+		return
+	}
+	s.gwBreaker.Observe(cdr.GatewayID, cdr.SIPCode, answered, cdr.Release)
 }

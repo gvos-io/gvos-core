@@ -132,13 +132,74 @@ func (l *List) Snapshot() []Entry {
 	}
 	for scope, byLen := range l.white {
 		for _, set := range byLen {
-			for pattern := range set {
-				out = append(out, Entry{Kind: "white", Scope: scope, Pattern: pattern})
+			for pattern, e := range set {
+				// Keep provenance (Source/ExpiresAt): the feed loop tells
+				// API-owned entries from its own by the TTL.
+				e.Kind, e.Scope, e.Pattern = "white", scope, pattern
+				out = append(out, e)
 			}
 		}
 	}
 	out = append(out, l.regexes...)
 	return out
+}
+
+// StaticSnapshot returns the permanent entries — the API-owned set,
+// which carries no TTL. Feed entries always have one, so this is the
+// part of the list a feed refresh must carry forward untouched.
+func (l *List) StaticSnapshot() []Entry {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.staticLocked()
+}
+
+// staticLocked is StaticSnapshot with the caller holding l.mu.
+func (l *List) staticLocked() []Entry {
+	var out []Entry
+	keep := func(e Entry) {
+		if e.ExpiresAt.IsZero() {
+			out = append(out, e)
+		}
+	}
+	for scope, byLen := range l.black {
+		for _, set := range byLen {
+			for pattern, e := range set {
+				e.Kind, e.Scope, e.Pattern = "black", scope, pattern
+				keep(e)
+			}
+		}
+	}
+	for scope, byLen := range l.white {
+		for _, set := range byLen {
+			for pattern, e := range set {
+				e.Kind, e.Scope, e.Pattern = "white", scope, pattern
+				keep(e)
+			}
+		}
+	}
+	for _, e := range l.regexes {
+		keep(e)
+	}
+	return out
+}
+
+// ReloadDynamic replaces ONLY the feed-sourced (TTL'd) entries; every
+// permanent entry stays exactly as it is. It is atomic with Add and
+// Remove: the feeds are fetched outside the lock and swapped in under
+// it, so an API change that lands while a fetch is in flight is never
+// undone by the refresh that started before it. A nil set switches
+// every dynamic entry off.
+func (l *List) ReloadDynamic(dynamic []Entry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	static := l.staticLocked()
+	l.reset()
+	for _, e := range static {
+		l.addEntry(e)
+	}
+	for _, e := range dynamic {
+		l.addEntry(e)
+	}
 }
 
 // Remove drops prefix rules matching tenant/kind/scope/pattern.

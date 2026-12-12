@@ -230,7 +230,7 @@ Subject 体系(`internal/events/events.go`):`gvos.cdr.completed/.raw`、`gvos.ca
 | Redis 收口 | 多副本账务正确([redis-adoption-plan.md](redis-adoption-plan.md)) | ✅ Phase 0-5 |
 | 跨副本结算 + Mode A | callmeta remote-settle + 叶子扣款 + risk/pkg 模式 | ✅ 2026-11-22 |
 | LCR 成本路由 | 竞研唯一功能开发缺口([competitive-analysis-vos-sbc.md](competitive-analysis-vos-sbc.md) §3.1) | ✅ |
-| 录音管道 | WAV/MP3 + OSS + 分轨 + presigned([recording-oss-upgrade-plan.md](recording-oss-upgrade-plan.md) R0-R4) | 🎯 方案定稿 |
+| 录音管道 | WAV + OSS + 分轨 + presigned（前期不做 MP3，[recording-oss-upgrade-plan.md](recording-oss-upgrade-plan.md) R0-R4） | 🎯 方案定稿 |
 | M18 | WebSocket 媒体流 beta(<500ms 端到端) | 🎯 |
 
 CI 硬门槛的诚实口径:v0.1 列了覆盖率/trivy/SIPp 冒烟/模糊测试,**实际 CI 仅 vet+test+build(hermetic)**。🎯 分批补齐:U 系列 e2e 进 testcontainers(阶段 A/B)→ 对账回归门 → 覆盖率与镜像扫描(M12 前)。

@@ -8,6 +8,7 @@ package account
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
@@ -190,6 +191,16 @@ func (b *BalanceR) SetAbsolute(ctx context.Context, id string, amt money.Amount)
 	return b.rdb.Raw().Set(ctx, balKey(id), int64(amt), 0).Err()
 }
 
+// incrScript refuses to create a missing key. INCRBY on a lost balance
+// used to materialise "delta" as the whole balance (a top-up of 10
+// after a flush became a balance of 10).
+var incrScript = rds.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return false
+end
+return redis.call('INCRBY', KEYS[1], ARGV[1])
+`)
+
 // IncrBy applies a signed delta on the Redis authority and returns the
 // post-increment balance. TopUp must use this (not SetAbsolute) so a
 // concurrent Reserve/Interim deduction is not clobbered by a stale PG
@@ -197,11 +208,85 @@ func (b *BalanceR) SetAbsolute(ctx context.Context, id string, amt money.Amount)
 func (b *BalanceR) IncrBy(ctx context.Context, id string, delta money.Amount) (money.Amount, error) {
 	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
 	defer cancel()
-	n, err := b.rdb.Raw().IncrBy(ctx, balKey(id), int64(delta)).Result()
+	res, err := incrScript.Run(ctx, b.rdb, []string{balKey(id)}, int64(delta))
 	if err != nil {
 		return 0, err
 	}
+	if res == nil {
+		return 0, fmt.Errorf("%w: %s", ErrNotSeeded, id)
+	}
+	n, ok := res.(int64)
+	if !ok {
+		return 0, fmt.Errorf("%w: %s", ErrNotSeeded, id)
+	}
 	return money.Amount(n), nil
+}
+
+// transferScript moves amt from KEYS[1] to KEYS[2] in one tick.
+// Returns {from, to} on success, 0 when from cannot cover amt, -1 when
+// from has no balance key, -2 when TO has none. Neither key is ever
+// created: a destination that lost its balance is re-seeded from the
+// PG snapshot at boot (SETNX), and a key materialised here would pin a
+// partial value that the re-seed then refuses to overwrite — the same
+// hazard refundScript guards against. A new child is seeded (at 0) by
+// its creator before the first allocation lands.
+var transferScript = rds.NewScript(`
+local amt = tonumber(ARGV[1])
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return -1
+end
+if redis.call('EXISTS', KEYS[2]) == 0 then
+  return -2
+end
+local from = tonumber(redis.call('GET', KEYS[1]))
+if from < amt then
+  return 0
+end
+local a = redis.call('INCRBY', KEYS[1], -amt)
+local b = redis.call('INCRBY', KEYS[2], amt)
+return {a, b}
+`)
+
+// ErrInsufficientBalance is a refused transfer: the source cannot
+// cover the amount. Callers map it to 403.
+var ErrInsufficientBalance = errors.New("insufficient balance")
+
+// Transfer atomically moves amt from one prepaid balance to another
+// (a tenant allocating credit downward). Errors: ErrInsufficientBalance
+// is the caller's doing (→ 403); ErrNotSeeded / ErrUnavailable are
+// platform faults and must not be reported as "insufficient credit".
+func (b *BalanceR) Transfer(ctx context.Context, fromID, toID string, amt money.Amount) (money.Amount, money.Amount, error) {
+	if amt <= 0 {
+		return 0, 0, fmt.Errorf("transfer amount must be positive")
+	}
+	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
+	defer cancel()
+	res, err := transferScript.Run(ctx, b.rdb, []string{balKey(fromID), balKey(toID)}, int64(amt))
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	switch v := res.(type) {
+	case int64:
+		if v == 0 {
+			return 0, 0, ErrInsufficientBalance
+		}
+		if v == -2 {
+			return 0, 0, fmt.Errorf("%w: %s", ErrNotSeeded, toID)
+		}
+		return 0, 0, fmt.Errorf("%w: %s", ErrNotSeeded, fromID)
+	case []any:
+		if len(v) < 2 {
+			return 0, 0, fmt.Errorf("transfer: bad script result")
+		}
+		a, aok := v[0].(int64)
+		c, bok := v[1].(int64)
+		if !aok || !bok {
+			return 0, 0, fmt.Errorf("transfer: bad script result")
+		}
+		return money.Amount(a), money.Amount(c), nil
+	default:
+		return 0, 0, fmt.Errorf("transfer: bad script result %T", res)
+	}
 }
 
 // SeedOne SETNXs a single account's credit (create-account path). Live
@@ -210,6 +295,14 @@ func (b *BalanceR) SeedOne(ctx context.Context, id string, credit money.Amount) 
 	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
 	defer cancel()
 	return b.rdb.Raw().SetNX(ctx, balKey(id), int64(credit), 0).Err()
+}
+
+// Discard drops an account's balance key (a provision that did not
+// complete). Never for a live account: the key IS the balance.
+func (b *BalanceR) Discard(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
+	defer cancel()
+	return b.rdb.Raw().Del(ctx, balKey(id)).Err()
 }
 
 // GetBalance is the BalanceAuthority face used by interim affordability.

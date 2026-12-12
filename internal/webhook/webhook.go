@@ -96,12 +96,25 @@ func SetBackoff(schedule []time.Duration) error {
 
 // NextRetry returns the delay after `attempts` failed attempts
 // (1-based), or ok=false when the delivery should dead-letter (the
-// whole schedule spent: attempt N+1 would exceed the table).
+// whole schedule spent: attempt N+1 would exceed the table). The
+// schedule is read under the same lock SetBackoff writes it with — an
+// unsynchronized len/index pair could straddle a schedule swap and
+// index out of range.
 func NextRetry(attempts int) (time.Duration, bool) {
+	backoffMu.RLock()
+	defer backoffMu.RUnlock()
 	if attempts < len(Backoff) {
 		return Backoff[attempts-1], true
 	}
 	return 0, false
+}
+
+// ScheduleLen is the number of steps in the live retry schedule: a
+// delivery that used them all is dead.
+func ScheduleLen() int {
+	backoffMu.RLock()
+	defer backoffMu.RUnlock()
+	return len(Backoff)
 }
 
 // WantsEvent reports whether a subscription listed the subject

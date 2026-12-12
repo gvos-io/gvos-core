@@ -222,6 +222,7 @@ func (s *Server) handleTopUp(w http.ResponseWriter, r *http.Request) {
 	// signals immediately instead of waiting out the dedupe hour.
 	rearmLowBalance(reqAccountID)
 	s.publishLowBalance(reqAccountID)
+	s.dropAccountIndex() // the list cache carries the mirror balance
 	writeJSON(w, 200, map[string]any{"account_id": reqAccountID, "balance": balance})
 }
 
@@ -275,7 +276,7 @@ func (s *Server) handleAccountList(w http.ResponseWriter, r *http.Request) {
 // point: a lost Redis is re-seeded from the last snapshot, bounded by
 // one rollup interval of movements.
 func (s *Server) snapshotRedisBalances(ctx context.Context) {
-	if s.bal == nil {
+	if s.bal == nil || s.pg == nil {
 		return
 	}
 	accs, err := s.store.List()
@@ -297,8 +298,12 @@ func (s *Server) snapshotRedisBalances(ctx context.Context) {
 			log.Printf("REDIS balance snapshot %s: write: %v", a.ID, err)
 			continue
 		}
-		a.Credit = bal
-		_ = s.store.Put(a)
+		// Only the balance moves on the LIVE record. Put() of the copy
+		// taken at List() wrote every other field back too, across a
+		// window as long as the whole loop: an account disabled (or
+		// re-priced, or renamed) meanwhile came back with its old
+		// configuration.
+		_ = s.store.SetCredit(a.ID, bal)
 		n++
 	}
 	if n > 0 {
@@ -333,9 +338,7 @@ func (s *Server) handleAccountGet(w http.ResponseWriter, r *http.Request) {
 // management knobs (name, rate_group, postpaid, max_debt,
 // max_concurrent, max_cps). Credit is deliberately not patchable —
 // balance moves only through topup/settlement so balance_ledger stays
-// the single money story. Disabling an account is NOT here: the
-// schema and admission path have no enabled flag yet (gap analysis
-// M6 remainder).
+// the single money story.
 func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) || !requirePATCH(w, r) {
 		return
@@ -367,6 +370,8 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 		httpErrorC(w, 400, "BAD_REQUEST", "body required")
 		return
 	}
+	// Validate everything against the snapshot BEFORE anything is
+	// written; fn (below) re-applies exactly the requested fields.
 	var maxDebt *money.Amount
 	if req.MaxDebt != nil {
 		if *req.MaxDebt < 0 {
@@ -379,10 +384,6 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		maxDebt = &amt
-		acc.MaxDebt = amt
-	}
-	if req.Name != nil {
-		acc.Name = *req.Name
 	}
 	if req.RateGroup != nil {
 		if *req.RateGroup == "" {
@@ -395,29 +396,14 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		acc.RateGroup = *req.RateGroup
 	}
-	if req.Postpaid != nil {
-		acc.Postpaid = *req.Postpaid
+	if req.MaxConcurrent != nil && *req.MaxConcurrent < 0 {
+		httpErrorC(w, 400, "BAD_REQUEST", "max_concurrent must be >= 0")
+		return
 	}
-	if req.MaxConcurrent != nil {
-		if *req.MaxConcurrent < 0 {
-			httpErrorC(w, 400, "BAD_REQUEST", "max_concurrent must be >= 0")
-			return
-		}
-		acc.Concurrent = *req.MaxConcurrent
-	}
-	if req.MaxCPS != nil {
-		if *req.MaxCPS < 0 {
-			httpErrorC(w, 400, "BAD_REQUEST", "max_cps must be >= 0")
-			return
-		}
-		acc.CPS = *req.MaxCPS
-	}
-	var enabled *bool
-	if req.Enabled != nil {
-		enabled = req.Enabled
-		acc.Enabled = *req.Enabled
+	if req.MaxCPS != nil && *req.MaxCPS < 0 {
+		httpErrorC(w, 400, "BAD_REQUEST", "max_cps must be >= 0")
+		return
 	}
 	var lowBal *money.Amount
 	if req.LowBalance != nil {
@@ -431,22 +417,65 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		lowBal = &amt
-		acc.LowBalance = amt
-		rearmLowBalance(id)
+	}
+	// A postpaid leaf is never given an authority key (a postpaid
+	// account locks nothing). Turning it prepaid without one left every
+	// call at 503 AUTHORITY_UNAVAILABLE until the next process boot
+	// re-seeded. Seed FIRST: SETNX keeps an existing key, and a failed
+	// seed then leaves the account exactly as it was.
+	if req.Postpaid != nil && !*req.Postpaid && before.Postpaid && s.bal != nil {
+		if serr := s.bal.SeedOne(r.Context(), id, before.Credit); serr != nil {
+			log.Printf("PATCH account %s: authority seed on postpaid->prepaid: %v", id, serr)
+			httpErrorC(w, 503, "AUTHORITY_UNAVAILABLE", "billing authority unavailable, retry shortly")
+			return
+		}
 	}
 	// Durable first, then the in-memory mirror (same discipline as
 	// gateway PUT).
 	if s.pg != nil {
-		if err := s.pg.UpdateAccountPatch(r.Context(), id, req.Name, req.RateGroup, req.Postpaid, maxDebt, req.MaxConcurrent, req.MaxCPS, lowBal, enabled); err != nil {
+		if err := s.pg.UpdateAccountPatch(r.Context(), id, req.Name, req.RateGroup, req.Postpaid, maxDebt, req.MaxConcurrent, req.MaxCPS, lowBal, req.Enabled); err != nil {
 			log.Printf("PATCH account %s failed: %v", id, err)
 			httpError(w, 500, err.Error())
 			return
 		}
 	}
-	if err := s.store.Put(acc); err != nil {
+	// Field by field on the LIVE record. The old Get → modify → Put of
+	// a whole copy wrote the balance back too, undoing a settle or
+	// top-up that landed in between — in memory mode that is real money.
+	acc, err = s.store.Update(id, func(a *account.Account) {
+		if req.Name != nil {
+			a.Name = *req.Name
+		}
+		if req.RateGroup != nil {
+			a.RateGroup = *req.RateGroup
+		}
+		if req.Postpaid != nil {
+			a.Postpaid = *req.Postpaid
+		}
+		if maxDebt != nil {
+			a.MaxDebt = *maxDebt
+		}
+		if req.MaxConcurrent != nil {
+			a.Concurrent = *req.MaxConcurrent
+		}
+		if req.MaxCPS != nil {
+			a.CPS = *req.MaxCPS
+		}
+		if lowBal != nil {
+			a.LowBalance = *lowBal
+		}
+		if req.Enabled != nil {
+			a.Enabled = *req.Enabled
+		}
+	})
+	if err != nil {
 		httpError(w, 500, err.Error())
 		return
 	}
+	if lowBal != nil {
+		rearmLowBalance(id)
+	}
+	s.dropAccountIndex() // the list cache holds copies of these fields
 	s.audit(r, "update", "account", id, before, acc)
 	// Peer replicas apply the same snapshot (create/update share the
 	// apply path; op distinguishes audit semantics only).

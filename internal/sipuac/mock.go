@@ -67,6 +67,34 @@ func (m *MockServer) Invites() []string {
 	return append([]string(nil), m.invites...)
 }
 
+// Messages returns every received message starting with prefix (raw,
+// line ends normalised to \n) — for packet-level assertions on ACK /
+// CANCEL / BYE, which carry per-leg dialog identifiers.
+func (m *MockServer) Messages(prefix string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, raw := range m.all {
+		if strings.HasPrefix(raw, prefix) {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
+// ForCall counts the messages with prefix whose Call-ID is callID.
+func (m *MockServer) ForCall(prefix, callID string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, raw := range m.all {
+		if strings.HasPrefix(raw, prefix) && strings.Contains(raw, "Call-ID: "+callID+"\n") {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
 func (m *MockServer) loop() {
 	buf := make([]byte, 65535)
 	for {
