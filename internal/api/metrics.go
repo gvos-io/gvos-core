@@ -10,16 +10,18 @@ import (
 // exposition (internal/shared/metrics); names follow the gvos_ prefix
 // so the dashboard can filter one job cleanly.
 //
+// The call-lifecycle series (gvos_calls_started_total,
+// gvos_calls_ended_total, gvos_callstart_seconds) are declared in
+// internal/appsvc next to the orchestration that drives them
+// (ADR-0007); the registry is process-wide, so this handler renders
+// them unchanged.
+//
 // Scraping is unauthenticated by design: the port carries no secrets
 // (counter/gauge values only) and the standard deployment binds it to
 // the internal network. Operators who expose 8080 publicly should gate
 // it at the ingress — a note lives in the operations manual.
 var (
-	mCallsStarted = metrics.Default.Counter("gvos_calls_started_total", "calls accepted through call/start (200s only)")
-	mCallsEnded   = metrics.Default.Counter("gvos_calls_ended_total", "calls finalized through call/end (both HTTP and bus faces)")
-	mCallsLive    = metrics.Default.Gauge("gvos_calls_live", "calls currently registered in the in-memory manager")
-	mRPCSeconds   = metrics.Default.Histogram("gvos_callstart_seconds", "call/start (bill-lock) handler duration",
-		[]float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5})
+	mCallsLive      = metrics.Default.Gauge("gvos_calls_live", "calls currently registered in the in-memory manager")
 	mCDRDupAcked    = metrics.Default.Counter("gvos_cdr_dup_acked_total", "cdr.raw redeliveries for already-finalized calls (acked idempotently)")
 	mNatsPublishErr = metrics.Default.Counter("gvos_nats_publish_errors_total", "NATS JetStream publish failures (before pump retries)")
 	mConsumerNak    = metrics.Default.Counter("gvos_consumer_nak_total", "durable-consumer handler failures (NAKs, before redelivery)")

@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -41,67 +40,19 @@ func (s *Server) tenantScopedAccount(w http.ResponseWriter, tenantID, id string)
 }
 
 // liveBalance reads the balance call admission reserves against: the
-// Redis authority when attached, else the in-memory mirror. Never
-// accounts.credit — that column is a periodic snapshot.
+// Redis authority when attached, else the in-memory mirror. Delegate —
+// the logic lives in appsvc.TransferService.LiveBalance (ADR-0007).
 func (s *Server) liveBalance(ctx context.Context, id string) (money.Amount, error) {
-	if s.bal != nil {
-		bal, err := s.bal.Get(ctx, id)
-		if err != nil {
-			// Callers have already established the account exists, so
-			// this is the authority failing, never a missing account.
-			return 0, fmt.Errorf("%w: %w", account.ErrUnavailable, err)
-		}
-		return bal, nil
-	}
-	return account.Balance(s.store, id)
+	return s.transfersvc.LiveBalance(ctx, id)
 }
 
-// transferDown is the ONE primitive that moves credit inside a tenant's
-// subtree (provisioning with initial_credit, top-up). The system that
-// answers call admission decides, and decides BOTH sides in the same
-// atomic step — a tenant reallocates credit, it never conjures it:
-//
-//	Redis attached → bal.Transfer, a single Lua tick.
-//	no Redis       → store.TransferCredit, under the store lock.
-//
-// PostgreSQL only records what the authority committed (RecordTransfer).
-// It used to be the other way round — PG "decided" first and Redis was
-// "mirrored" in two separate steps — so in PG mode every transfer failed
-// (a boolean bound where the balance belongs), and without PG a failed
-// second step left the tenant debited and the child not credited.
-//
-// Errors: account.ErrInsufficientBalance is the tenant's doing (403);
-// account.ErrNotSeeded / account.ErrUnavailable are platform faults
-// and must never be reported as "insufficient credit" (503).
+// transferDown is the ONE primitive that moves credit inside a
+// tenant's subtree (provisioning with initial_credit, top-up).
+// Delegate — the logic, including the authority-first ordering and
+// the error classes (shortfall 403 vs platform fault 503), lives in
+// appsvc.TransferService.TransferDown (ADR-0007).
 func (s *Server) transferDown(ctx context.Context, fromID, toID string, amt money.Amount, operator string) (money.Amount, money.Amount, error) {
-	if s.bal != nil {
-		fromBal, toBal, err := s.bal.Transfer(ctx, fromID, toID, amt)
-		if err != nil {
-			return 0, 0, err
-		}
-		if s.pg != nil {
-			if rerr := s.pg.RecordTransfer(ctx, fromID, toID, amt, fromBal, toBal, operator); rerr != nil {
-				// The authority has committed. Same discipline as the
-				// admin top-up write-back: loud, never a refusal — the
-				// hourly snapshot re-syncs the balances.
-				log.Printf("TRANSFER %s -> %s of %s NOT JOURNALED: %v", fromID, toID, amt, rerr)
-			}
-		}
-		// The mirror follows the authority's own post-movement numbers.
-		_ = s.store.SetCredit(fromID, fromBal)
-		_ = s.store.SetCredit(toID, toBal)
-		return fromBal, toBal, nil
-	}
-	fromBal, toBal, err := s.store.TransferCredit(fromID, toID, amt)
-	if err != nil {
-		return 0, 0, err
-	}
-	if s.pg != nil {
-		if rerr := s.pg.RecordTransfer(ctx, fromID, toID, amt, fromBal, toBal, operator); rerr != nil {
-			log.Printf("TRANSFER %s -> %s of %s NOT JOURNALED: %v", fromID, toID, amt, rerr)
-		}
-	}
-	return fromBal, toBal, nil
+	return s.transfersvc.TransferDown(ctx, fromID, toID, amt, operator)
 }
 
 // writeTransferError answers a refused or failed transfer. Only a

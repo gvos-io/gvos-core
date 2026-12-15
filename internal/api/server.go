@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gvos-io/gvos-core/internal/appsvc"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/account"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/pkgplan"
@@ -90,6 +91,13 @@ type Server struct {
 	workers        []*events.Consumer        // running async workers (stopped at exit)
 	workerNames    []string                  // surfaced in /v1/stats
 	startAt        time.Time
+
+	// Application services (ADR-0007): the cross-domain orchestrations
+	// both transports share. Assembled at the end of the constructors
+	// (initAppServices); the Server methods that used to hold the logic
+	// are thin delegates over them.
+	callsvc     *appsvc.CallService
+	transfersvc *appsvc.TransferService
 
 	// Tenant CDR stream taps (Phase D): per-connection subscribers of
 	// /v1/tenant/cdr-stream, fed from storeCdr. Non-blocking drops.
@@ -261,6 +269,7 @@ func NewServer() *Server {
 	s.rateList = demoRates()
 	s.rates = rate.NewTable(s.rateList)
 	s.calls = s.newCallManager()
+	s.initAppServices()
 	return s
 }
 
@@ -439,6 +448,7 @@ func NewPGServer(ctx context.Context, dsn string) (*Server, error) {
 	go pg.StartRuntimePurge(context.Background())
 	s.startRecordingRetention()
 	s.calls = s.newCallManager()
+	s.initAppServices()
 	return s, nil
 }
 
@@ -511,6 +521,78 @@ func (s *Server) newCallManager() *callcore.Manager {
 	// them; teardown rides the gvos.call.teardown event queue.
 	m.StartInterimDriver(0)
 	return m
+}
+
+// initAppServices assembles the application services (ADR-0007). Runs
+// at the end of both constructors, after every domain handle exists.
+// The hooks are closures over s: they read the Server fields AT CALL
+// TIME, so the later Attach* wiring (bus, Redis) and the runtime
+// toggles (recording, asyncCdr) are seen without re-assembly, and the
+// cfgMu-guarded reads run the exact critical sections — same lock,
+// same order, same contents — that the pre-split inline code ran.
+func (s *Server) initAppServices() {
+	s.callsvc = appsvc.NewCallService(appsvc.CallDeps{
+		Calls:     s.calls,
+		Store:     s.store,
+		PG:        s.pg,
+		DIDs:      s.dids,
+		AXB:       s.axb,
+		Blocklist: s.blocklist,
+		Risk:      s.risk,
+		Gateways:  s.gws,
+		Breaker:   s.gwBreaker,
+		Media:     s.media,
+		Packages:  s.pkg,
+		Hooks: appsvc.CallHooks{
+			Emit: s.emit,
+			RateTableFor: func(accID string) *rate.Table {
+				s.cfgMu.RLock()
+				rates := s.rates
+				if acc, aerr := s.store.Get(accID); aerr == nil && s.rateTables != nil {
+					// Per-account pricing: the account's own rate group, falling
+					// back to the default table (rate_group used to be decorative).
+					if tbl := s.rateTables[acc.RateGroup]; tbl != nil {
+						rates = tbl
+					}
+				}
+				s.cfgMu.RUnlock()
+				return rates
+			},
+			UserIndexLookup: func(username string) (string, bool) {
+				s.cfgMu.RLock()
+				id, ok := s.userIndex[username]
+				s.cfgMu.RUnlock()
+				return id, ok
+			},
+			RecordEnabled: func() bool { return s.recordEnabled },
+			AsyncCDR:      func() bool { return s.asyncCdr },
+			NotifyDialed: func(callID string) {
+				s.advanceOrigination(callID, origDialing, "")
+			},
+			NotifyAnswered: func(callID string) {
+				s.advanceOrigination(callID, origAnswered, "")
+			},
+			NotifyEnded: func(callID, release string) {
+				s.advanceOrigination(callID, origEnded, release)
+			},
+			PublishRiskBlocked:      s.publishRiskBlocked,
+			PublishPackageExhausted: s.publishPackageExhausted,
+			PublishLowBalance:       s.publishLowBalance,
+			StoreCDR:                s.storeCdr,
+			EnqueueCDR: func(cdr *callcore.CDR) bool {
+				if s.events == nil {
+					return false
+				}
+				return s.events.Enqueue(events.SubjectCDRCompleted, cdr)
+			},
+			PersistSettlement: s.persistSettlement,
+		},
+	})
+	s.transfersvc = appsvc.NewTransferService(appsvc.TransferDeps{
+		Store: s.store,
+		PG:    s.pg,
+		Bal:   func() *account.BalanceR { return s.bal },
+	})
 }
 
 func demoRates() []rate.Rate {
@@ -712,11 +794,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 // errorEnvelope is the Phase A error contract (api-conventions §3):
 // {"error":{"code","message"}}. Codes are stable, machine-readable
 // SCREAMING_SNAKE strings the callers branch on; message is the
-// human detail.
-type errorEnvelope struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
+// human detail. The type itself lives in appsvc — the application
+// services build error payloads with it (ADR-0007) — and this alias
+// keeps every api construction site and test assertion on the one
+// identical type.
+type errorEnvelope = appsvc.ErrorEnvelope
 
 // errCodeFor maps HTTP status codes to the stable error code set.
 // 403 keeps three distinct causes (balance/blocklist/risk) which the

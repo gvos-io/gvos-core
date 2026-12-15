@@ -53,6 +53,15 @@ var forbidden = map[string][]string{
 	"github.com/gvos-io/gvos-core/internal/recpipe": {
 		"github.com/gvos-io/gvos-core/internal/api",
 	},
+	// Application service layer (ADR-0007): orchestration sits between
+	// the interface layer and the domains — it may reach any domain and
+	// the shared kernel, but never the interface layer. That edge would
+	// invert the dependency direction and re-parasite the orchestration
+	// onto HTTP/NATS (the state appsvc exists to end). api → appsvc is
+	// the sanctioned direction and needs no rule.
+	"github.com/gvos-io/gvos-core/internal/appsvc": {
+		"github.com/gvos-io/gvos-core/internal/api",
+	},
 }
 
 func TestForbiddenDependencyEdges(t *testing.T) {
