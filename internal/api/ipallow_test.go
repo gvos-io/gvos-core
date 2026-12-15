@@ -17,7 +17,7 @@ import (
 func TestIPAllowAdminAPI(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 
 	srv := httptest.NewServer(MuxFor(s))
 	defer srv.Close()
@@ -154,7 +154,7 @@ func TestIPAllowDeleteRoute(t *testing.T) {
 		{ID: "vpn", CIDR: "10.8.0.0/16", Action: "allow"},
 	})
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 	srv := httptest.NewServer(MuxFor(s))
 	defer srv.Close()
 	defer flush(s)
@@ -236,7 +236,7 @@ func TestIPAllowEmptyGuard(t *testing.T) {
 		{ID: "last", CIDR: "192.168.1.0/24", Action: "allow"},
 	})
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 	srv := httptest.NewServer(MuxFor(s))
 	defer srv.Close()
 	defer flush(s)

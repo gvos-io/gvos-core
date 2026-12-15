@@ -140,10 +140,10 @@ func TestWebhookMemoryModeSubscriptions(t *testing.T) {
 	}
 
 	// The subscription used to evaporate: list empty, dispatcher empty.
-	if got := len(s.whDispatch.SubscriptionCount()); got != 1 {
+	if got := len(s.evgw.whDispatch.SubscriptionCount()); got != 1 {
 		t.Fatalf("dispatcher subscriptions = %d, want 1", got)
 	}
-	for _, sub := range s.whDispatch.SubscriptionCount() {
+	for _, sub := range s.evgw.whDispatch.SubscriptionCount() {
 		if sub.ID != created.ID || sub.URL != "https://8.8.8.8/hook" || sub.Secret == "" {
 			t.Fatalf("subscription = %+v", sub)
 		}
@@ -168,7 +168,7 @@ func TestWebhookMemoryModeSubscriptions(t *testing.T) {
 	if rec := doAdmin(t, h, "DELETE", "/v1/admin/webhooks/"+created.ID, nil); rec.Code != 200 {
 		t.Fatalf("delete = %d", rec.Code)
 	}
-	if got := len(s.whDispatch.SubscriptionCount()); got != 0 {
+	if got := len(s.evgw.whDispatch.SubscriptionCount()); got != 0 {
 		t.Fatalf("dispatcher subscriptions after delete = %d, want 0", got)
 	}
 }

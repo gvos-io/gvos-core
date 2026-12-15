@@ -53,31 +53,8 @@ func (s *Server) finishCDR(ctx context.Context, cdr *callcore.CDR, req callEndRe
 // Delegate — appsvc.CallService.ObserveBreaker.
 func (s *Server) observeBreaker(cdr *callcore.CDR) { s.callsvc.ObserveBreaker(cdr) }
 
-// maxInMemoryCDRs caps the recent-CDR ring: the CDR list API is a
-// "what just happened" view, PG is the history authority. The cap
-// bounds the memory a long-lived replica burns (the U1 drill
-// accumulated 19k rows in-memory for nothing).
-const maxInMemoryCDRs = 10000
-
-// storeCdr appends into the bounded, lock-guarded ring. Callers run
-// on both the HTTP face and the 16 NATS responder workers — the
-// lock is what keeps handleCDRList/statsBody racing them safe.
-// Interface-layer state on purpose (ADR-0007): the ring and its
-// mutex are shared with the CDR-list/stats/tenant-scan readers that
-// live here; appsvc calls in through the StoreCDR hook.
-func (s *Server) storeCdr(cdr *callcore.CDR) {
-	s.cdrsMu.Lock()
-	if len(s.cdrs) >= maxInMemoryCDRs {
-		// Drop from the head: copy the newest max-1 forward, then
-		// overwrite the last slot. Steady-state cost is one memmove,
-		// not a realloc.
-		copy(s.cdrs, s.cdrs[1:])
-		s.cdrs[len(s.cdrs)-1] = cdr
-		s.cdrsMu.Unlock()
-		s.tapAndPublish(cdr)
-		return
-	}
-	s.cdrs = append(s.cdrs, cdr)
-	s.cdrsMu.Unlock()
-	s.tapAndPublish(cdr)
-}
+// storeCdr appends into the bounded, lock-guarded ring — a thin
+// delegate over cdrRing.storeCdr (round-5 split), kept because the
+// appsvc StoreCDR hook and the tests bind to it. The ring, its mutex
+// and the tap fan-out live in cdr_ring.go.
+func (s *Server) storeCdr(cdr *callcore.CDR) { s.cdrRing.storeCdr(cdr) }

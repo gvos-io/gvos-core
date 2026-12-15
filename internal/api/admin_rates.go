@@ -65,25 +65,10 @@ func (s *Server) handleRateUpsert(w http.ResponseWriter, r *http.Request) {
 		return
 	} else {
 		// Memory mode: upsert into rateList so rebuildRates sees it.
-		s.cfgMu.Lock()
-		replaced := false
-		for i, rr := range s.rateList {
-			if rr.Prefix == req.Prefix {
-				s.rateList[i] = rate.Rate{
-					Prefix: req.Prefix, Price: priceAmt,
-					InitDur: req.InitDur, StepDur: req.StepDur, MinDur: req.MinDur,
-				}
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			s.rateList = append(s.rateList, rate.Rate{
-				Prefix: req.Prefix, Price: priceAmt,
-				InitDur: req.InitDur, StepDur: req.StepDur, MinDur: req.MinDur,
-			})
-		}
-		s.cfgMu.Unlock()
+		s.cfg.upsertMemoryRate(rate.Rate{
+			Prefix: req.Prefix, Price: priceAmt,
+			InitDur: req.InitDur, StepDur: req.StepDur, MinDur: req.MinDur,
+		})
 	}
 	// Live rate table rebuild: the next call uses the new price.
 	s.rebuildRates()
@@ -140,15 +125,14 @@ func (s *Server) handleRateList(w http.ResponseWriter, r *http.Request) {
 		httpErrorC(w, 400, "BAD_REQUEST", "memory mode has a single implicit demo group")
 		return
 	}
-	s.cfgMu.RLock()
-	rows := make([]map[string]any, 0, len(s.rateList))
-	for _, rr := range s.rateList {
+	list := s.cfg.rateListSnapshot()
+	rows := make([]map[string]any, 0, len(list))
+	for _, rr := range list {
 		rows = append(rows, map[string]any{
 			"group": "demo", "prefix": rr.Prefix, "price": rr.Price.String(),
 			"init_dur": rr.InitDur, "step_dur": rr.StepDur, "min_dur": rr.MinDur,
 		})
 	}
-	s.cfgMu.RUnlock()
 	writeJSON(w, 200, map[string]any{"rates": rows, "items": rows, "count": len(rows)})
 }
 
@@ -187,20 +171,7 @@ func (s *Server) handleRateDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		s.cfgMu.Lock()
-		kept := s.rateList[:0]
-		found := false
-		for _, rr := range s.rateList {
-			if rr.Prefix == prefix {
-				found = true
-				continue
-			}
-			kept = append(kept, rr)
-		}
-		s.rateList = kept
-		s.rates = rate.NewTable(s.rateList)
-		s.cfgMu.Unlock()
-		if !found {
+		if !s.cfg.deleteMemoryRate(prefix) {
 			httpErrorC(w, 404, "NOT_FOUND", "no live rate for prefix "+prefix)
 			return
 		}
@@ -217,7 +188,7 @@ func (s *Server) handleRateGroupList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.pg == nil {
-		out := []map[string]any{{"name": "demo", "live_rates": len(s.rateList)}}
+		out := []map[string]any{{"name": "demo", "live_rates": s.cfg.rateListLen()}}
 		writeJSON(w, 200, map[string]any{"groups": out, "items": out, "count": 1, "mode": "memory"})
 		return
 	}
@@ -342,14 +313,7 @@ func (s *Server) handleRateQuote(w http.ResponseWriter, r *http.Request) {
 		group = "demo"
 	}
 	now := time.Now()
-	s.cfgMu.RLock()
-	tbl := s.rates
-	if s.rateTables != nil {
-		if t := s.rateTables[group]; t != nil {
-			tbl = t
-		}
-	}
-	s.cfgMu.RUnlock()
+	tbl := s.cfg.rateTableForGroup(group)
 	entry := tbl.Lookup(req.Dest, int(now.Weekday()), now.Hour()*60+now.Minute())
 	if entry == nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no rate for destination "+req.Dest+" in group "+group)

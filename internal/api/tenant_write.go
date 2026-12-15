@@ -146,10 +146,7 @@ func (s *Server) handleTenantTopUp(w http.ResponseWriter, r *http.Request) {
 // the username, or the id where memory mode uses it as one ("1000" is
 // both the demo user's SIP username and its id).
 func (s *Server) usernameTaken(username string) bool {
-	s.cfgMu.RLock()
-	_, taken := s.userIndex[username]
-	s.cfgMu.RUnlock()
-	if taken {
+	if _, taken := s.cfg.userIndexLookup(username); taken {
 		return true
 	}
 	if _, err := s.store.Get(username); err == nil {
@@ -162,15 +159,7 @@ func (s *Server) usernameTaken(username string) bool {
 // when a concurrent create claimed it first (memory mode has no unique
 // constraint to arbitrate).
 func (s *Server) claimUsername(username, id string) bool {
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-	if s.userIndex != nil {
-		if _, taken := s.userIndex[username]; taken {
-			return false
-		}
-		s.userIndex[username] = id
-	}
-	return true
+	return s.cfg.claimUsername(username, id)
 }
 
 // tenantMayUseRateGroup reports whether a tenant may put a child on the
@@ -188,12 +177,7 @@ func (s *Server) tenantMayUseRateGroup(ctx context.Context, name, tenantRootID s
 		}
 		return ok
 	}
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	if tbl, ok := s.rateTables[name]; ok && tbl != nil {
-		return true
-	}
-	return name == "demo" && s.rates != nil
+	return s.cfg.rateGroupAvailable(name)
 }
 
 // undoProvision removes a child whose provisioning did not complete
@@ -202,11 +186,7 @@ func (s *Server) tenantMayUseRateGroup(ctx context.Context, name, tenantRootID s
 // tenant's retry with a smaller amount answers 409.
 func (s *Server) undoProvision(childID, username, parentID string) {
 	s.store.Delete(childID)
-	s.cfgMu.Lock()
-	if s.userIndex != nil && s.userIndex[username] == childID {
-		delete(s.userIndex, username)
-	}
-	s.cfgMu.Unlock()
+	s.cfg.unclaimUsername(username, childID)
 	s.dropAccountIndex()
 	s.dropTenantSet()
 	// Never funded (or already unwound): the authority key is empty and

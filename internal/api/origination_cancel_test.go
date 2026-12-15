@@ -33,7 +33,7 @@ func originateOps(s *Server, cap *capturePoster, callID string) []string {
 func TestCallCancelInstructsTheDialer(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 	h := MuxFor(s)
 	key := issueKey(s, acl.RoleTenant, "agent1")
 
@@ -69,7 +69,7 @@ func TestCallCancelInstructsTheDialer(t *testing.T) {
 func TestCallCancelAnsweredUsesTeardown(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 	h := MuxFor(s)
 	key := issueKey(s, acl.RoleTenant, "agent1")
 

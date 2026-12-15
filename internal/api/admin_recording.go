@@ -15,9 +15,7 @@ func (s *Server) handleRecordGet(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	s.cfgMu.RLock()
-	enabled := s.recordEnabled
-	s.cfgMu.RUnlock()
+	enabled := s.cfg.recordingEnabled()
 	writeJSON(w, 200, map[string]any{"enabled": enabled})
 }
 
@@ -32,10 +30,7 @@ func (s *Server) handleRecordToggle(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 400, "body required")
 		return
 	}
-	s.cfgMu.Lock()
-	before := s.recordEnabled
-	s.recordEnabled = req.Enabled
-	s.cfgMu.Unlock()
+	before := s.cfg.setRecordingEnabled(req.Enabled)
 	// Persist (PG mode) so restarts and new replicas load the toggle;
 	// broadcast so existing peers follow instantly.
 	if s.pg != nil {
@@ -46,7 +41,7 @@ func (s *Server) handleRecordToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "toggle", "recording", "", map[string]any{"enabled": before}, map[string]any{"enabled": req.Enabled})
 	s.emit(events.SubjectCfgReload, map[string]any{"entity": "recording", "enabled": req.Enabled})
-	writeJSON(w, 200, map[string]any{"enabled": s.recordEnabled})
+	writeJSON(w, 200, map[string]any{"enabled": s.cfg.recordEnabled})
 }
 
 // POST /v1/admin/blocklist {"kind","scope","pattern","is_regex"} -

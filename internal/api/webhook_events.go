@@ -14,12 +14,10 @@ import (
 )
 
 // emitContractEvent fans one contract event to the webhook
-// dispatcher (typed projection, tenant-scoped, non-blocking).
+// dispatcher — a thin delegate over the EventGateway entry (the
+// dispatcher handle lives there since the round-5 split).
 func (s *Server) emitContractEvent(event string, owners []string, data any) {
-	if s.whDispatch == nil {
-		return
-	}
-	s.whDispatch.PublishEnvelopeScoped(event, demoTenant, owners, data)
+	s.evgw.emitContractEvent(event, owners, data)
 }
 
 // publishRiskBlocked is called from the call-start admission path when

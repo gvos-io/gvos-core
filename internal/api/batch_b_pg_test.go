@@ -56,9 +56,9 @@ func TestPGPersistenceAcrossRestart(t *testing.T) {
 
 	// Rates: the PG backfill must surface the seeded price book (the
 	// admin list used to always be empty in PG mode).
-	s1.cfgMu.RLock()
-	loadedRates := len(s1.rateList)
-	s1.cfgMu.RUnlock()
+	s1.cfg.mu.RLock()
+	loadedRates := len(s1.cfg.rateList)
+	s1.cfg.mu.RUnlock()
 	if loadedRates == 0 {
 		t.Fatal("PG mode loaded no rates into rateList (backfill broken)")
 	}

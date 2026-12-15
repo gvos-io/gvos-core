@@ -59,7 +59,7 @@ func directoryGateway(s *Server, id string) *gateway.Gateway {
 func TestGatewayBroadcastKeepsTheDirectory(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 	s.gws.Reload([]gateway.Gateway{
 		{ID: "gw-dead", Name: "dead", SipAddr: "dead:5060", Protocol: "udp", Priority: 1, Weight: 100, Enabled: true},
 		{ID: "gw-live", Name: "live", SipAddr: "live:5060", Protocol: "udp", Priority: 7, Weight: 100, Enabled: true},
@@ -93,7 +93,7 @@ func TestGatewayBroadcastKeepsTheDirectory(t *testing.T) {
 
 	// …so the gateway can still be found and unlocked, and comes back.
 	cap2 := &capturePoster{}
-	s.events = events.NewWithPoster(cap2)
+	s.evgw.events = events.NewWithPoster(cap2)
 	if _, _, changed := s.gwBreaker.Unlock("gw-dead"); !changed {
 		t.Fatal("precondition: gw-dead is not tripped")
 	}

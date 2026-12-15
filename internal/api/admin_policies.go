@@ -353,9 +353,7 @@ func (s *Server) handleBlocklistSourcesPut(w http.ResponseWriter, r *http.Reques
 	// The live spec is what restartFeeds parses: without this the new
 	// spec was only persisted, and the loop kept running the old one
 	// (or stayed off) until the next boot.
-	s.cfgMu.Lock()
-	s.feedsSpec = req.Spec
-	s.cfgMu.Unlock()
+	s.cfg.setFeedsSpec(req.Spec)
 	// No timer on the loop's context: a one-hour AfterFunc used to
 	// cancel it, so feeds silently stopped refreshing an hour after
 	// every PUT.
@@ -375,12 +373,10 @@ func (s *Server) handleBlocklistSourcesDelete(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	s.cfgMu.Lock()
-	s.feedsSpec = ""
-	s.cfgMu.Unlock()
-	// Stops the loop with cfgMu released (restartFeeds owns the
-	// ordering); this call used to block forever on the loop's stop
-	// while holding cfgMu for writing, which froze every call start.
+	s.cfg.setFeedsSpec("")
+	// Stops the loop with the registry lock released (restartFeeds owns
+	// the ordering); this call used to block forever on the loop's stop
+	// while holding the lock for writing, which froze every call start.
 	s.restartFeeds(context.Background())
 	s.audit(r, "delete", "blocklist_feeds", "", nil, nil)
 	writeJSON(w, 200, map[string]any{"feeds_off": true})

@@ -70,9 +70,9 @@ func TestBlocklistFeedDeleteDoesNotWedgeCallPlane(t *testing.T) {
 	if !stopped {
 		t.Error("feed loop still registered after DELETE")
 	}
-	s.cfgMu.RLock()
-	spec := s.feedsSpec
-	s.cfgMu.RUnlock()
+	s.cfg.mu.RLock()
+	spec := s.cfg.feedsSpec
+	s.cfg.mu.RUnlock()
 	if spec != "" {
 		t.Errorf("feedsSpec = %q after DELETE, want empty", spec)
 	}
@@ -117,9 +117,9 @@ func TestBlocklistSourcesPutAppliesNewSpec(t *testing.T) {
 		t.Fatalf("put = %d", rec.Code)
 	}
 	// The spec the loop runs must be the one that was just saved.
-	s.cfgMu.RLock()
-	spec := s.feedsSpec
-	s.cfgMu.RUnlock()
+	s.cfg.mu.RLock()
+	spec := s.cfg.feedsSpec
+	s.cfg.mu.RUnlock()
 	if spec != "fraud@http://127.0.0.1:1/feed" {
 		t.Errorf("feedsSpec = %q, want the PUT body (the loop ran the stale spec)", spec)
 	}

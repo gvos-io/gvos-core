@@ -18,8 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gvos-io/gvos-core/internal/callcore"
-
 	"github.com/gvos-io/gvos-core/internal/billingdomain/account"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
 	"github.com/gvos-io/gvos-core/internal/shared/acl"
@@ -79,29 +77,17 @@ const tenantSetCacheTTL = 5 * time.Second
 // cache when fresh. Set membership only changes on account
 // create/delete, which drop the entry (dropTenantSet).
 func (s *Server) tenantAccountsCached(tenantID string) map[string]bool {
-	s.cfgMu.RLock()
-	if e, ok := s.tenantSetCache[tenantID]; ok && time.Since(e.at) < tenantSetCacheTTL {
-		s.cfgMu.RUnlock()
-		return e.set
+	if set, ok := s.cfg.tenantSet(tenantID); ok {
+		return set
 	}
-	s.cfgMu.RUnlock()
 	set := s.tenantAccounts(tenantID)
-	s.cfgMu.Lock()
-	if s.tenantSetCache == nil {
-		s.tenantSetCache = map[string]tenantSetEntry{}
-	}
-	s.tenantSetCache[tenantID] = tenantSetEntry{set: set, at: time.Now()}
-	s.cfgMu.Unlock()
+	s.cfg.putTenantSet(tenantID, set)
 	return set
 }
 
 // dropTenantSet invalidates the cached set after an account
 // create/delete (membership changed).
-func (s *Server) dropTenantSet() {
-	s.cfgMu.Lock()
-	s.tenantSetCache = nil
-	s.cfgMu.Unlock()
-}
+func (s *Server) dropTenantSet() { s.cfg.dropTenantSet() }
 
 func (s *Server) tenantAccounts(tenantID string) map[string]bool {
 	set := map[string]bool{tenantID: true}
@@ -247,42 +233,11 @@ func (s *Server) handleTenantCDRs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cdrsMu.Lock()
-	n := len(s.cdrs)
-	cursor := 0
-	if c := r.URL.Query().Get("cursor"); c != "" {
-		if v, err := json.Number(c).Int64(); err == nil && v >= 0 && int(v) <= n {
-			cursor = int(v)
-		} else {
-			s.cdrsMu.Unlock()
-			httpErrorC(w, 400, "BAD_CURSOR", "cursor out of range")
-			return
-		}
+	out, nextCursor, hasMore, badCursor := s.cdrRing.pageTenant(r.URL.Query().Get("cursor"), limit, set)
+	if badCursor {
+		httpErrorC(w, 400, "BAD_CURSOR", "cursor out of range")
+		return
 	}
-	out := make([]*tenantCDRRow, 0, limit)
-	// The cursor counts ring rows scanned (newest first), not rows
-	// returned: other tenants' rows are skipped by the scan too. It
-	// used to advance by the returned count, so a tenant with few
-	// calls among many got the same page back forever.
-	i := n - 1 - cursor
-	for ; i >= 0 && len(out) < limit; i-- {
-		cdr := s.cdrs[i]
-		if !set[cdr.AccountID] {
-			continue
-		}
-		out = append(out, &tenantCDRRow{
-			CallID: cdr.CallID, AccountID: cdr.AccountID, Dest: cdr.Dest,
-			StartTime: cdr.StartTime.Format(time.RFC3339), Duration: cdr.Duration,
-			BilledSecs: cdr.BilledSecs, Cost: cdr.Cost.String(),
-			Currency: "CNY", Release: cdr.Release, SIPCode: cdr.SIPCode,
-		})
-	}
-	// i now points below the last row examined.
-	nextCursor, hasMore := 0, false
-	if i >= 0 {
-		nextCursor, hasMore = n-1-i, true
-	}
-	s.cdrsMu.Unlock()
 	// Envelope: next_cursor is the api-conventions §4 name; the legacy
 	// cursor/has_more pair stays for v1 compatibility.
 	writeJSON(w, 200, map[string]any{"cdrs": out, "items": out, "count": len(out), "cursor": nextCursor, "has_more": hasMore, "next_cursor": nextCursor})
@@ -325,11 +280,9 @@ func (s *Server) handleTenantStats(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		// Snapshot under the write lock, compute outside — holding
-		// cdrsMu across the scan blocked storeCdr (the billing write
-		// path) for the whole walk.
-		s.cdrsMu.Lock()
-		ring := append([]*callcore.CDR(nil), s.cdrs...)
-		s.cdrsMu.Unlock()
+		// the ring mutex across the scan blocked storeCdr (the billing
+		// write path) for the whole walk.
+		ring := s.cdrRing.snapshot()
 		for _, cdr := range ring {
 			if !set[cdr.AccountID] {
 				continue

@@ -274,17 +274,15 @@ func (s *Server) webhookPatch(w http.ResponseWriter, r *http.Request, sc webhook
 // memAddWebhookSub/memRemoveWebhookSub/memWebhookSubs manage the
 // process-local subscription set used when there is no PG webhook
 // store (memory mode). Secrets ride along for signing but are never
-// listed back (one-time display, same as keys/SIP passwords).
+// listed back (one-time display, same as keys/SIP passwords). The
+// subscription slice and its critical sections live in the
+// ConfigRegistry (round-5 split); these are thin delegates.
 func (s *Server) memWebhookSubs() []webhook.Subscription {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return append([]webhook.Subscription(nil), s.whMemSubs...)
+	return s.cfg.memWebhookSubs()
 }
 
 func (s *Server) memAddWebhookSub(sub webhook.Subscription) {
-	s.cfgMu.Lock()
-	s.whMemSubs = append(s.whMemSubs, sub)
-	s.cfgMu.Unlock()
+	s.cfg.addMemWebhookSub(sub)
 	s.refreshWebhookDispatcher()
 }
 
@@ -293,43 +291,14 @@ func (s *Server) memAddWebhookSub(sub webhook.Subscription) {
 // tenant scope the tenant binding is part of the match: a tenant
 // cannot patch an operator subscription or another tenant's.
 func (s *Server) memPatchWebhookSub(id string, sc webhookScope, url *string, events []string, active *bool) bool {
-	s.cfgMu.Lock()
-	found := false
-	for i := range s.whMemSubs {
-		if s.whMemSubs[i].ID == id && sc.matches(s.whMemSubs[i].Tenant) {
-			found = true
-			if url != nil {
-				s.whMemSubs[i].URL = *url
-			}
-			if events != nil {
-				s.whMemSubs[i].Events = events
-			}
-			if active != nil {
-				s.whMemSubs[i].Active = *active
-			}
-		}
-	}
-	s.cfgMu.Unlock()
-	return found
+	return s.cfg.patchMemWebhookSub(id, sc, url, events, active)
 }
 
 // memRemoveWebhookSub drops the matching subscription (memory-mode
 // delete); the tenant binding is part of the match under a tenant
 // scope.
 func (s *Server) memRemoveWebhookSub(id string, sc webhookScope) bool {
-	s.cfgMu.Lock()
-	found := false
-	kept := s.whMemSubs[:0]
-	for _, sub := range s.whMemSubs {
-		if sub.ID == id && sc.matches(sub.Tenant) {
-			found = true
-			continue
-		}
-		kept = append(kept, sub)
-	}
-	s.whMemSubs = kept
-	s.cfgMu.Unlock()
-	return found
+	return s.cfg.removeMemWebhookSub(id, sc)
 }
 
 // refreshWebhookDispatcher reloads the active subscription set into
@@ -338,11 +307,11 @@ func (s *Server) memRemoveWebhookSub(id string, sc webhookScope) bool {
 // returned 201 while the subscription evaporated — list empty,
 // nothing ever delivered).
 func (s *Server) refreshWebhookDispatcher() {
-	if s.whDispatch == nil {
+	if s.evgw.whDispatch == nil {
 		return
 	}
 	if s.whStore == nil {
-		s.whDispatch.SetSubscriptions(s.memWebhookSubs())
+		s.evgw.whDispatch.SetSubscriptions(s.memWebhookSubs())
 		return
 	}
 	rows, err := s.whStore.ListWebhooks(context.Background())
@@ -354,7 +323,7 @@ func (s *Server) refreshWebhookDispatcher() {
 	for _, rw := range rows {
 		subs = append(subs, webhook.Subscription{ID: rw.ID, URL: rw.URL, Secret: rw.Secret, Events: rw.Events, Active: rw.Active, Tenant: rw.TenantID})
 	}
-	s.whDispatch.SetSubscriptions(subs)
+	s.evgw.whDispatch.SetSubscriptions(subs)
 }
 
 // GET/PUT /v1/admin/webhooks/retry-policy: the delivery retry

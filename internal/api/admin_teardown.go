@@ -33,7 +33,7 @@ func (s *Server) handleCallTeardown(w http.ResponseWriter, r *http.Request) {
 
 	s.audit(r, "teardown", "call", callID, nil, map[string]string{"reason": reason})
 	s.emit(events.SubjectCallTeardown, map[string]string{"call_id": callID, "reason": reason})
-	if s.events == nil {
+	if s.evgw.events == nil {
 		dispatchTeardown(callID, reason)
 	}
 	writeJSON(w, 202, map[string]any{

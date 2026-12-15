@@ -79,19 +79,8 @@ func (s *Server) handleTenantCDRStream(w http.ResponseWriter, r *http.Request) {
 	set := s.tenantAccountsCached(id.TenantID)
 	ch := make(chan []byte, 64)
 	tap := &cdrTap{set: set, ch: ch}
-	s.cdrTapsMu.Lock()
-	s.cdrTaps = append(s.cdrTaps, tap)
-	s.cdrTapsMu.Unlock()
-	defer func() {
-		s.cdrTapsMu.Lock()
-		for i, t := range s.cdrTaps {
-			if t == tap {
-				s.cdrTaps = append(s.cdrTaps[:i], s.cdrTaps[i+1:]...)
-				break
-			}
-		}
-		s.cdrTapsMu.Unlock()
-	}()
+	s.cdrRing.addTap(tap)
+	defer s.cdrRing.removeTap(tap)
 
 	// All writes (data, control, ping, pong) serialize here — the
 	// reader answers pings from its goroutine while the loop below
@@ -168,9 +157,7 @@ func (s *Server) handleTenantCDRStream(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
-			s.cdrsMu.Lock()
-			ring := append([]*callcore.CDR(nil), s.cdrs...)
-			s.cdrsMu.Unlock()
+			ring := s.cdrRing.snapshot()
 			// ring is oldest→newest; replay in chronological order.
 			for _, c := range ring {
 				if set[c.AccountID] && c.StartTime.After(since) {
@@ -236,37 +223,6 @@ type cdrTap struct {
 	dropped atomic.Int64 // frames shed on a full buffer, surfaced to the client
 }
 
-// fanCDRTap delivers one contract envelope to every matching tap.
-// Called from storeCdr (both HTTP and bus faces) — non-blocking, the
-// observability tier never blocks billing (slow taps drop frames).
-func (s *Server) fanCDRTap(env []byte, accountID string) {
-	s.cdrTapsMu.Lock()
-	defer s.cdrTapsMu.Unlock()
-	for _, t := range s.cdrTaps {
-		if t.set[accountID] {
-			select {
-			case t.ch <- env:
-			default:
-				t.dropped.Add(1)
-			}
-		}
-	}
-}
-
-// tapAndPublish is the single post-persist seam: fan the contract
-// envelope to tenant CDR streams and to the webhook dispatcher
-// (which wraps it into the per-subscription envelopes). Non-blocking
-// everywhere — the billing path never waits on observability.
-func (s *Server) tapAndPublish(cdr *callcore.CDR) {
-	data := contractCDRData(cdr)
-	if b, err := json.Marshal(data); err == nil {
-		s.fanCDRTap(b, cdr.AccountID)
-	}
-	if s.whDispatch != nil {
-		// Scoped: a tenant-owned subscription receives this call only
-		// when its tenant is the caller's account or one of its
-		// ancestors. Unscoped, every tenant on the platform was mailed
-		// every call.
-		s.whDispatch.PublishEnvelopeScoped(webhook.EventCDRCompleted, demoTenant, s.callOwners(cdr.AccountID), data)
-	}
-}
+// The tap fan-out (fanCDRTap) and the post-persist seam
+// (tapAndPublish) live on cdrRing (cdr_ring.go) — the ring feeds the
+// taps from its write path.

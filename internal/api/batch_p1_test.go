@@ -102,7 +102,7 @@ func TestWebhookPatchMemory(t *testing.T) {
 		t.Fatalf("patch = %d body=%s", rec.Code, rec.Body.String())
 	}
 	found := false
-	for _, sub := range s.whDispatch.SubscriptionCount() {
+	for _, sub := range s.evgw.whDispatch.SubscriptionCount() {
 		if sub.ID == created.ID {
 			found = true
 			if sub.URL != "https://8.8.4.4/hook2" || sub.Active ||
@@ -176,7 +176,7 @@ func TestTenantWebhookDeleteScoped(t *testing.T) {
 	if rec := tenantDo("DELETE", "/v1/tenant/webhooks/"+ops.ID, nil); rec.Code != 404 {
 		t.Fatalf("tenant delete operator webhook = %d, want 404", rec.Code)
 	}
-	for _, sub := range s.whDispatch.SubscriptionCount() {
+	for _, sub := range s.evgw.whDispatch.SubscriptionCount() {
 		if sub.ID == mine.ID {
 			t.Fatal("deleted tenant webhook still in dispatcher")
 		}

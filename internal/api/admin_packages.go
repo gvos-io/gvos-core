@@ -56,9 +56,7 @@ func (s *Server) handlePackages(w http.ResponseWriter, r *http.Request) {
 		// caller path in callStart).
 		assignID := req.Assign
 		if _, err := s.store.Get(assignID); err != nil {
-			s.cfgMu.RLock()
-			id, ok := s.userIndex[assignID]
-			s.cfgMu.RUnlock()
+			id, ok := s.cfg.userIndexLookup(assignID)
 			if ok {
 				assignID = id
 			} else {
@@ -77,9 +75,7 @@ func (s *Server) handlePackages(w http.ResponseWriter, r *http.Request) {
 		// Same resolution rule as assign (SIP username or internal id).
 		unassignID := req.Unassign
 		if _, err := s.store.Get(unassignID); err != nil {
-			s.cfgMu.RLock()
-			id, ok := s.userIndex[unassignID]
-			s.cfgMu.RUnlock()
+			id, ok := s.cfg.userIndexLookup(unassignID)
 			if ok {
 				unassignID = id
 			} else {
@@ -110,12 +106,8 @@ func (s *Server) handlePackageUsage(w http.ResponseWriter, r *http.Request) {
 	acc := r.URL.Query().Get("account")
 	// Accept the SIP username like every other account reference here.
 	if _, err := s.store.Get(acc); err != nil {
-		s.cfgMu.RLock()
-		if id, ok := s.userIndex[acc]; ok {
-			s.cfgMu.RUnlock()
+		if id, ok := s.cfg.userIndexLookup(acc); ok {
 			acc = id
-		} else {
-			s.cfgMu.RUnlock()
 		}
 	}
 	free, spend, ok := s.pkg.Usage(acc)

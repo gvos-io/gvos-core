@@ -44,18 +44,18 @@ func TestTenantStreamSinceValidation(t *testing.T) {
 func TestCDRTapDropCounter(t *testing.T) {
 	s := NewServer()
 	tap := &cdrTap{set: map[string]bool{"a": true}, ch: make(chan []byte, 2)}
-	s.cdrTapsMu.Lock()
-	s.cdrTaps = append(s.cdrTaps, tap)
-	s.cdrTapsMu.Unlock()
+	s.cdrRing.tapsMu.Lock()
+	s.cdrRing.taps = append(s.cdrRing.taps, tap)
+	s.cdrRing.tapsMu.Unlock()
 
 	for i := 0; i < 5; i++ {
-		s.fanCDRTap([]byte("frame"), "a")
+		s.cdrRing.fanCDRTap([]byte("frame"), "a")
 	}
 	if n := tap.dropped.Load(); n != 3 {
 		t.Fatalf("dropped = %d, want 3 (5 frames into a 2-slot buffer)", n)
 	}
 	// Out-of-scope taps never see the frame, never count a drop.
-	s.fanCDRTap([]byte("frame"), "b")
+	s.cdrRing.fanCDRTap([]byte("frame"), "b")
 	if n := tap.dropped.Load(); n != 3 {
 		t.Fatalf("out-of-scope frame counted: dropped = %d", n)
 	}

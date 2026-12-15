@@ -22,7 +22,7 @@ import (
 func TestGatewayAdminAPI(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 	srv := httptest.NewServer(MuxFor(s))
 	defer srv.Close()
 	defer flush(s)
@@ -159,8 +159,8 @@ func TestCdrRawConsumerHandler(t *testing.T) {
 	if err := handler([]byte(`{"call_id":"cdrr-1","duration":30,"sip_code":200}`)); err != nil {
 		t.Fatalf("cdr.raw handler error: %v", err)
 	}
-	if len(s.cdrs) != 1 || s.cdrs[0].CallID != "cdrr-1" {
-		t.Fatalf("CDR ring = %v", s.cdrs)
+	if len(s.cdrRing.rows) != 1 || s.cdrRing.rows[0].CallID != "cdrr-1" {
+		t.Fatalf("CDR ring = %v", s.cdrRing.rows)
 	}
 	// Unknown call: idempotent terminal — acked (nil), because a BYE
 	// retransmission re-publishing cdr.raw after finalization is the
@@ -181,7 +181,7 @@ func TestCdrRawConsumerHandler(t *testing.T) {
 func TestGatewayBroadcastLCROrder(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 
 	// Two gateways serving 86: expensive (grp demo = 0.05/min per demo
 	// seed), cheap (a lower demo rate is not available in the demo

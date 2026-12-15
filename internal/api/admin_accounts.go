@@ -94,11 +94,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	// Keep the live username->ID index warm so freshly created accounts
 	// are immediately callable/resolvable by SIP username.
-	if s.userIndex != nil {
-		s.cfgMu.Lock()
-		s.userIndex[req.Username] = id
-		s.cfgMu.Unlock()
-	}
+	s.cfg.putUserIndex(req.Username, id)
 	s.dropAccountIndex()
 	s.dropTenantSet()
 	s.audit(r, "create", "account", id, nil,
@@ -519,13 +515,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	s.dropAccountIndex()
 	s.dropTenantSet()
 	// Drop stale username mappings pointing at the deleted account.
-	s.cfgMu.Lock()
-	for u, mapped := range s.userIndex {
-		if mapped == id {
-			delete(s.userIndex, u)
-		}
-	}
-	s.cfgMu.Unlock()
+	s.cfg.dropUserIndexFor(id)
 	// The Redis balance key is left in place: Seed() filters deleted
 	// accounts on next boot, and re-creating the same username mints a
 	// new id, so the stale key is unreachable.

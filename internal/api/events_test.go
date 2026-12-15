@@ -45,8 +45,8 @@ func (c *capturePoster) snapshot() (subjects []string, bodies []map[string]any) 
 }
 
 func flush(s *Server) { // flush the queue so pump-side assertions are safe
-	if s.events != nil {
-		s.events.Close()
+	if s.evgw.events != nil {
+		s.evgw.events.Close()
 	}
 }
 
@@ -56,7 +56,7 @@ func flush(s *Server) { // flush the queue so pump-side assertions are safe
 func TestEventBusCallAndAdminEvents(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 
 	base := time.Unix(1_700_000_000, 0)
 	cur := base
@@ -122,7 +122,7 @@ func TestEventBusCallAndAdminEvents(t *testing.T) {
 func TestEventBusTeardown(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 
 	base := time.Unix(1_700_000_000, 0)
 	cur := base
@@ -194,7 +194,7 @@ func TestEventBusTeardown(t *testing.T) {
 func TestEventBusCfgReloadBroadcast(t *testing.T) {
 	s := NewServer()
 	cap := &capturePoster{}
-	s.events = events.NewWithPoster(cap)
+	s.evgw.events = events.NewWithPoster(cap)
 
 	srv := httptest.NewServer(MuxFor(s))
 	defer srv.Close()

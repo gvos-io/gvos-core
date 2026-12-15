@@ -102,7 +102,7 @@ func TestBreakerExponentialCooldown(t *testing.T) {
 func TestGatewayBreakerRouteFace(t *testing.T) {
 	s := NewServer()
 	cp := &capturePoster{}
-	s.events = events.NewWithPoster(cp)
+	s.evgw.events = events.NewWithPoster(cp)
 	h := MuxFor(s)
 
 	// Two gateways; gw-dead keeps failing (the breaker seam is the

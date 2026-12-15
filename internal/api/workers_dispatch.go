@@ -52,7 +52,7 @@ func StartAsyncWorkers(s *Server) {
 		cdrwWorkers := envInt("GVOS_CDRW_WORKERS", 2)
 		// CDR persistence: at-least-once writes with exactly-once effects
 		// (uq_cdr_call collapses redeliveries).
-		if c, err := s.events.NewDurableConsumer("CDRW", events.SubjectCDRCompleted,
+		if c, err := s.evgw.events.NewDurableConsumer("CDRW", events.SubjectCDRCompleted,
 			func(data []byte) error { return s.cdrPersistHandler(data) }, cdrwWorkers); err != nil {
 			log.Printf("CDR writer disabled (sync fallback stays): %v", err)
 		} else {
@@ -63,7 +63,7 @@ func StartAsyncWorkers(s *Server) {
 		}
 
 		// Audit trail: the admin.changed feed IS the audit record.
-		if c, err := s.events.NewDurableConsumer("AUDIT", events.SubjectAdminChanged,
+		if c, err := s.evgw.events.NewDurableConsumer("AUDIT", events.SubjectAdminChanged,
 			func(data []byte) error { return s.auditWriterHandler(data) }, 1); err != nil {
 			log.Printf("audit writer disabled (sync fallback stays): %v", err)
 		} else {
@@ -76,12 +76,12 @@ func StartAsyncWorkers(s *Server) {
 	// Teardown executor: consumes the teardown event itself. If the
 	// executor is down, instructions persist in the stream and drain
 	// on restart — no req/reply timeout to lose.
-	if c, err := s.events.NewDurableConsumer("TEARDOWN", events.SubjectCallTeardown,
+	if c, err := s.evgw.events.NewDurableConsumer("TEARDOWN", events.SubjectCallTeardown,
 		func(data []byte) error { return s.teardownDispatchHandler(data) }, 1); err != nil {
 		// Core mode (no JetStream): broadcast fallback — acceptable in
 		// the degraded single-node shape; duplicate CANCELs are
 		// harmless against unknown calls.
-		if err2 := s.events.Subscribe(events.SubjectCallTeardown, func(data []byte) {
+		if err2 := s.evgw.events.Subscribe(events.SubjectCallTeardown, func(data []byte) {
 			_ = s.teardownDispatchHandler(data)
 		}); err2 != nil {
 			log.Printf("teardown executor disabled (direct-call fallback stays): %v / %v", err, err2)
@@ -261,7 +261,7 @@ func (s *Server) auditWriterHandler(data []byte) error {
 // failed POST NAKs with a 1s redelivery delay (at-least-once), and
 // MaxDeliver=5 quarantines poison payloads for operations.
 func StartWebhookDispatcher(s *Server) *events.Consumer {
-	consumer, err := s.events.NewDurableConsumer("WEBHOOKS", events.SubjectCDRCompleted,
+	consumer, err := s.evgw.events.NewDurableConsumer("WEBHOOKS", events.SubjectCDRCompleted,
 		func(data []byte) error { return postWebhook(s.webhookURL, data) }, 2)
 	if err != nil {
 		log.Printf("webhook dispatcher disabled: %v", err)
@@ -341,7 +341,7 @@ func payloadOf(data []byte) map[string]any {
 // like a call-path alert. Plain subscribe: every replica maintains a
 // full mirror; the table is observability, not work distribution.
 func StartRegConsumer(s *Server) {
-	if err := s.events.Subscribe(events.SubjectRegEvent, func(data []byte) {
+	if err := s.evgw.events.Subscribe(events.SubjectRegEvent, func(data []byte) {
 		var ev struct {
 			User    string `json:"user"`
 			Op      string `json:"op"` // "reg" | "expire"
@@ -409,8 +409,8 @@ func StartCdrRawConsumer(s *Server) {
 	// Competing workers (GVOS_CDRR_WORKERS, default 4): a single CDRR
 	// goroutine capped end-call throughput under BYE storms (settle-
 	// ment is Redis+package+emit).
-	if c, err := s.events.NewDurableConsumer("CDRR", events.SubjectCDRRaw, handler, envInt("GVOS_CDRR_WORKERS", 4)); err != nil {
-		if err2 := s.events.Subscribe(events.SubjectCDRRaw, func(data []byte) {
+	if c, err := s.evgw.events.NewDurableConsumer("CDRR", events.SubjectCDRRaw, handler, envInt("GVOS_CDRR_WORKERS", 4)); err != nil {
+		if err2 := s.evgw.events.Subscribe(events.SubjectCDRRaw, func(data []byte) {
 			_ = handler(data)
 		}); err2 != nil {
 			log.Printf("cdr.raw consumer disabled: %v / %v", err, err2)
@@ -556,7 +556,7 @@ func StartCallSvc(s *Server) {
 			return callReply(code, body)
 		},
 	} {
-		if err := s.events.Respond(subject, serve); err != nil {
+		if err := s.evgw.events.Respond(subject, serve); err != nil {
 			log.Printf("call service %s disabled: %v", subject, err)
 		}
 	}
@@ -566,7 +566,7 @@ func StartCallSvc(s *Server) {
 // startStatsSvc serves /v1/stats-equivalent snapshots over req/reply
 // for ops tooling that lives on the bus.
 func StartStatsSvc(s *Server) {
-	if err := s.events.Respond(events.SubjectStats, func(req []byte) []byte {
+	if err := s.evgw.events.Respond(events.SubjectStats, func(req []byte) []byte {
 		b, _ := json.Marshal(s.statsBody())
 		return b
 	}); err != nil {
@@ -580,7 +580,7 @@ func StartStatsSvc(s *Server) {
 // the authoritative source. Memory-mode peers can only honor rate
 // rebuilds from their own list; blocklist reloads require PG.
 func StartCfgReloadSubscriber(s *Server) {
-	if err := s.events.Subscribe(events.SubjectCfgReload, func(data []byte) {
+	if err := s.evgw.events.Subscribe(events.SubjectCfgReload, func(data []byte) {
 		s.applyCfgReload(data)
 	}); err != nil {
 		log.Printf("cfg-reload subscriber disabled: %v", err)
@@ -713,15 +713,7 @@ func (s *Server) applyCfgReload(data []byte) {
 			}
 			if op.Op == "delete" {
 				s.store.Delete(op.Account.ID)
-				if s.userIndex != nil {
-					s.cfgMu.Lock()
-					for u, mapped := range s.userIndex {
-						if mapped == op.Account.ID {
-							delete(s.userIndex, u)
-						}
-					}
-					s.cfgMu.Unlock()
-				}
+				s.cfg.dropUserIndexFor(op.Account.ID)
 				log.Printf("CFG-RELOAD account deleted via bus (%s)", op.Account.ID)
 				return
 			}
@@ -739,11 +731,7 @@ func (s *Server) applyCfgReload(data []byte) {
 				a.LowBalance, a.Enabled = op.Account.LowBalance, op.Account.Enabled
 			}); err == nil {
 				s.dropAccountIndex()
-				s.cfgMu.Lock()
-				if s.userIndex != nil {
-					s.userIndex[a.Username] = a.ID
-				}
-				s.cfgMu.Unlock()
+				s.cfg.putUserIndex(a.Username, a.ID)
 				log.Printf("CFG-RELOAD account fields applied via bus (%s %s)", a.ID, a.Username)
 				return
 			}
@@ -759,11 +747,7 @@ func (s *Server) applyCfgReload(data []byte) {
 				return
 			}
 			s.dropAccountIndex()
-			if s.userIndex != nil {
-				s.cfgMu.Lock()
-				s.userIndex[op.Account.Username] = op.Account.ID
-				s.cfgMu.Unlock()
-			}
+			s.cfg.putUserIndex(op.Account.Username, op.Account.ID)
 			log.Printf("CFG-RELOAD account applied via bus (%s %s)", op.Account.ID, op.Account.Username)
 		case "credit":
 			// Absolute balance (idempotent on replay), not the delta.
@@ -791,7 +775,7 @@ func (s *Server) applyCfgReload(data []byte) {
 				log.Printf("CFG-RELOAD recording bad payload: %v", err)
 				return
 			}
-			s.recordEnabled = op.Enabled
+			s.cfg.recordEnabled = op.Enabled
 			log.Printf("CFG-RELOAD recording toggle applied via bus (enabled=%v)", op.Enabled)
 		case "risk":
 			// Full-rule-set replace, same semantics as the admin API.

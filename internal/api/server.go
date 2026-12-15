@@ -42,15 +42,10 @@ import (
 
 type Server struct {
 	store          *account.Store
-	rates          *rate.Table
-	rateList       []rate.Rate  // memory-mode source of truth for the table
-	cfgMu          sync.RWMutex // guards rates, rateList, userIndex
+	cfg            *ConfigRegistry // registry-lock-guarded configuration state (rates, indexes, caches — see config_registry.go)
 	calls          *callcore.Manager
-	cdrs           []*callcore.CDR
-	cdrsMu         sync.Mutex                // guards cdrs (NATS responders append concurrently with HTTP reads)
+	cdrRing        *cdrRing                  // bounded recent-CDR ring + tenant stream taps (see cdr_ring.go)
 	pg             *store.PG                 // nil in memory mode
-	userIndex      map[string]string         // SIP username -> account ID (PG mode)
-	recordEnabled  bool                      // global recording opt-in (admin toggle)
 	blocklist      *blocklist.List           // number screening (black/white rules)
 	ipallow        *ipallow.List             // source-IP admission (default-deny)
 	risk           *riskctrl.Engine          // real-time fraud engine (freq/cost/prefix/reg_freq)
@@ -65,17 +60,12 @@ type Server struct {
 	rds            *rds.Client               // Redis runtime-state authority (nil = off, memory authoritative)
 	recpipe        *recpipe.Uploader         // recording pipeline (nil = off)
 	recStore       recpipe.Storage           // archive backend (LocalFS or S3/RustFS)
-	whDispatch     *webhook.Dispatcher       // outbound webhook fan-out (nil = off)
+	evgw           *EventGateway             // outbound event plane: bus poster + webhook fan-out + edge aliases
 	whStore        WebhookStore              // subscription storage (nil = memory-local)
-	whMemSubs      []webhook.Subscription    // memory-mode subscriptions (whStore==nil); cfgMu-guarded
 	gwMu           sync.Mutex                // serializes gateway full-set read-modify-write
-	feedsSpec      string                    // blocklist feed spec (cfgMu-guarded; admin face or boot env)
 	feedStop       func()                    // live feed-loop stop (feedMu-guarded; nil = off)
-	feedMu         sync.Mutex                // serializes the feed-loop stop→start lifecycle (never held with cfgMu)
-	accountIndex   []*account.Account        // sorted account snapshot cache (bench bug #7)
-	tenantSetCache map[string]tenantSetEntry // tenant→account-set cache (5s TTL)
+	feedMu         sync.Mutex                // serializes the feed-loop stop→start lifecycle (never held with the registry lock)
 	keysEverLoaded bool                      // P0-1: legacy fallback dies once any key has existed
-	rateTables     map[string]*rate.Table    // per-group pricing (demo fallback; accounts price against their own rate_group)
 	gwBreaker      *gateway.Breaker          // online-gateway circuit breaker (CB-1)
 	origMu         sync.RWMutex              // origination resource state (below)
 	origCalls      map[string]*store.CallRow // memory-mode origination rows
@@ -84,7 +74,6 @@ type Server struct {
 	origDedupSwept time.Time                 // last prune of origDedup (origMu)
 	redisLocks     bool                      // single-runner locks active (rollup/rebroadcast dedup)
 	bal            *account.BalanceR         // redis balance face (nil = in-memory authority)
-	events         *events.Publisher         // NATS event bus (nil = publishing off)
 	webhookURL     string                    // webhook dispatcher target ("" = off)
 	asyncCdr       bool                      // CDRW worker owns CDR persistence
 	asyncAudit     bool                      // AUDIT worker owns the audit trail
@@ -98,79 +87,17 @@ type Server struct {
 	// are thin delegates over them.
 	callsvc     *appsvc.CallService
 	transfersvc *appsvc.TransferService
-
-	// Tenant CDR stream taps (Phase D): per-connection subscribers of
-	// /v1/tenant/cdr-stream, fed from storeCdr. Non-blocking drops.
-	cdrTapsMu sync.Mutex
-	cdrTaps   []*cdrTap
 }
 
-// emit is the single event-bus seam: nil-safe and best-effort. The
-// billing answer never waits on the bus (publisher queues internally).
-// Three subjects carry a dot-free edge alias (the Kamailio nats module's
-// event_route lexer cannot express dots): cfg.reload, risk.alert and
-// call.teardown are dual-published so core replicas subscribe to the
-// canonical dotted name while the signaling edge subscribes to the
-// alias. Payloads are identical — aliases are transport copies, not
-// semantic forks.
-func (s *Server) emit(subject string, payload any) {
-	if s.whDispatch != nil && subject != events.SubjectCDRCompleted {
-		// Phase D fan-out: customer endpoints subscribed to this
-		// subject receive the same payload (signed; retries in the
-		// dispatcher). CDR completed is owned solely by tapAndPublish
-		// (contract envelope) — publishing here too double-delivers
-		// and double-increments seq.
-		s.whDispatch.PublishScoped(subject, s.eventOwners(subject, payload), payload)
-	}
-	if s.events == nil {
-		return
-	}
-	s.events.Publish(subject, payload)
-	switch subject {
-	case events.SubjectCfgReload:
-		s.events.Publish(events.SubjectEdgeCfgReload, payload)
-	case events.SubjectRiskAlert:
-		s.events.Publish(events.SubjectEdgeRiskAlert, payload)
-	case events.SubjectCallTeardown:
-		s.events.Publish(events.SubjectEdgeTeardown, payload)
-	}
-}
+// emit is the single event-bus seam — a thin delegate over the
+// EventGateway (round-5 split), which owns the bus poster, the
+// webhook fan-out entry and the edge alias table. Kept so every call
+// site stays unchanged.
+func (s *Server) emit(subject string, payload any) { s.evgw.Emit(subject, payload) }
 
-// callOwners lists the tenant identities whose scope holds an account:
-// the account itself and every ancestor up to its root. A tenant/agent
-// key is bound to one of them (see tenantAccounts), so a webhook
-// subscription owned by that key sees exactly the calls under it.
-func (s *Server) callOwners(accountID string) []string {
-	chain, err := s.store.Chain(accountID)
-	if err != nil {
-		return []string{accountID}
-	}
-	owners := make([]string, 0, len(chain))
-	for _, a := range chain {
-		owners = append(owners, a.ID)
-	}
-	return owners
-}
-
-// eventOwners names the tenant identities an event belongs to, for
-// webhook scoping. An event whose account cannot be named from its
-// payload belongs to nobody: platform subscriptions alone see it.
-func (s *Server) eventOwners(subject string, payload any) []string {
-	m, _ := payload.(map[string]string)
-	accountID := m["account"]
-	if accountID == "" {
-		accountID = m["account_id"]
-	}
-	if accountID == "" && m["call_id"] != "" {
-		if acc, ok := s.calls.AccountOf(m["call_id"]); ok {
-			accountID = acc
-		}
-	}
-	if accountID == "" {
-		return []string{}
-	}
-	return s.callOwners(accountID)
-}
+// callOwners is a thin delegate over the EventGateway's webhook
+// scoping helper (see event_gateway.go).
+func (s *Server) callOwners(accountID string) []string { return s.evgw.callOwners(accountID) }
 
 // partitionMonthsAhead is how many future monthly CDR partitions the
 // boot / hourly ensure step keeps ready.
@@ -196,9 +123,7 @@ func (r *lcrRater) BestRate(group, dest string) *money.Amount {
 			// Memory mode: filter rateList by group membership (the
 			// demo list is single-group; rateList entries carry no
 			// group so all serve the demo group).
-			r.s.cfgMu.RLock()
-			list := append([]rate.Rate(nil), r.s.rateList...)
-			r.s.cfgMu.RUnlock()
+			list := r.s.cfg.rateListSnapshot()
 			tbl = rate.NewTable(list)
 		}
 		r.cache[group] = tbl
@@ -228,20 +153,11 @@ func (s *Server) rebuildRates() {
 			for g, list := range groups {
 				tables[g] = rate.NewTable(list)
 			}
-			s.cfgMu.Lock()
-			defer s.cfgMu.Unlock()
-			s.rateTables = tables
-			if tbl, ok := tables["demo"]; ok {
-				s.rates = tbl
-			}
+			s.cfg.setRateTables(tables)
 			return
 		}
 	}
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-	// DB reload failed (or memory mode): rebuild the demo table from
-	// the in-memory list.
-	s.rates = rate.NewTable(s.rateList)
+	s.cfg.rebuildDemoTable()
 }
 
 // NewServer builds the in-memory demo server (dev/test mode).
@@ -249,8 +165,10 @@ func NewServer() *Server {
 	s := &Server{store: account.NewStore(), blocklist: blocklist.New(), ipallow: ipallow.New(), risk: riskctrl.New(), media: mediastream.New(), pkg: pkgplan.New(), gws: gateway.New(), axb: axb.NewStore(), dids: did.NewStore(), regs: regtable.New(), acl: acl.NewStore(), idem: newIdemStore(), startAt: time.Now(),
 		origCalls: map[string]*store.CallRow{}, origIndex: map[string]bool{}, origDedup: map[string]time.Time{},
 	}
+	s.evgw = newEventGateway(s)
+	s.cfg = newConfigRegistry(s.store)
+	s.cdrRing = newCDRRing(s)
 	s.gwBreaker = gateway.NewBreaker(gateway.DefaultBreakerConfig(), s.onBreakerTransition)
-	s.userIndex = map[string]string{}
 
 	// Demo seed: one tenant chain and a small rate table. The tenant
 	// root is postpaid (it invoices); agents and users are prepaid.
@@ -266,8 +184,7 @@ func NewServer() *Server {
 		{ID: "demo-gw-backup", Name: "demo-gw-backup", SipAddr: "demo-gw:5060", Protocol: "udp", Priority: 10, Weight: 100, Enabled: true},
 	})
 
-	s.rateList = demoRates()
-	s.rates = rate.NewTable(s.rateList)
+	s.cfg.initMemoryRates(demoRates())
 	s.calls = s.newCallManager()
 	s.initAppServices()
 	return s
@@ -282,6 +199,9 @@ func NewPGServer(ctx context.Context, dsn string) (*Server, error) {
 	s := &Server{store: account.NewStore(), pg: pg, blocklist: blocklist.New(), ipallow: ipallow.New(), risk: riskctrl.New(), media: mediastream.New(), pkg: pkgplan.New(), gws: gateway.New(), axb: axb.NewStore(), dids: did.NewStore(), regs: regtable.New(), acl: acl.NewStore(), idem: newIdemStore(), startAt: time.Now(),
 		origCalls: map[string]*store.CallRow{}, origIndex: map[string]bool{}, origDedup: map[string]time.Time{},
 	}
+	s.evgw = newEventGateway(s)
+	s.cfg = newConfigRegistry(s.store)
+	s.cdrRing = newCDRRing(s)
 	s.gwBreaker = gateway.NewBreaker(gateway.DefaultBreakerConfig(), s.onBreakerTransition)
 	// CDR partitions: the schema ships a fixed window only, and the
 	// first month without one fails every CDR insert. Make sure this
@@ -320,11 +240,7 @@ func NewPGServer(ctx context.Context, dsn string) (*Server, error) {
 	for g, list := range groups {
 		tables[g] = rate.NewTable(list)
 	}
-	s.cfgMu.Lock()
-	s.rateList = rows
-	s.rates = tables["demo"]
-	s.rateTables = tables
-	s.cfgMu.Unlock()
+	s.cfg.initRates(rows, tables)
 	if n, err := pg.LoadBlocklist(ctx, s.blocklist); err != nil {
 		log.Printf("blocklist load failed: %v", err)
 	} else if n > 0 {
@@ -351,8 +267,8 @@ func NewPGServer(ctx context.Context, dsn string) (*Server, error) {
 		Enabled bool `json:"enabled"`
 	}
 	if err := pg.GetSetting(ctx, "recording", &recSetting); err == nil {
-		s.recordEnabled = recSetting.Enabled
-		log.Printf("recording toggle restored from settings (enabled=%v)", s.recordEnabled)
+		s.cfg.recordEnabled = recSetting.Enabled
+		log.Printf("recording toggle restored from settings (enabled=%v)", s.cfg.recordEnabled)
 	} else if !errors.Is(err, store.ErrSettingNotFound) {
 		log.Printf("recording setting load failed: %v", err)
 	}
@@ -437,10 +353,7 @@ func NewPGServer(ctx context.Context, dsn string) (*Server, error) {
 			log.Printf("loaded %d API keys", len(keys))
 		}
 	}
-	s.userIndex = map[string]string{}
-	for _, a := range mustList(s.store) {
-		s.userIndex[a.Username] = a.ID
-	}
+	s.cfg.resetUserIndex(mustList(s.store))
 	log.Printf("loaded %d accounts from PostgreSQL", n)
 	s.startReportWorker()
 	// Hourly dead-row sweep: idempotency keys past the replay TTL and
@@ -472,7 +385,7 @@ func (s *Server) newCallManager() *callcore.Manager {
 			// finance desk reacts to — balance drained mid-call.
 			s.emit(events.SubjectAccountLowBalance, map[string]string{"call_id": callID, "reason": reason})
 		}
-		if s.events == nil {
+		if s.evgw.events == nil {
 			// No bus: pre-NATS behavior, executor runs inline.
 			dispatchTeardown(callID, reason)
 		}
@@ -528,7 +441,7 @@ func (s *Server) newCallManager() *callcore.Manager {
 // The hooks are closures over s: they read the Server fields AT CALL
 // TIME, so the later Attach* wiring (bus, Redis) and the runtime
 // toggles (recording, asyncCdr) are seen without re-assembly, and the
-// cfgMu-guarded reads run the exact critical sections — same lock,
+// registry-guarded reads run the exact critical sections — same lock,
 // same order, same contents — that the pre-split inline code ran.
 func (s *Server) initAppServices() {
 	s.callsvc = appsvc.NewCallService(appsvc.CallDeps{
@@ -544,28 +457,11 @@ func (s *Server) initAppServices() {
 		Media:     s.media,
 		Packages:  s.pkg,
 		Hooks: appsvc.CallHooks{
-			Emit: s.emit,
-			RateTableFor: func(accID string) *rate.Table {
-				s.cfgMu.RLock()
-				rates := s.rates
-				if acc, aerr := s.store.Get(accID); aerr == nil && s.rateTables != nil {
-					// Per-account pricing: the account's own rate group, falling
-					// back to the default table (rate_group used to be decorative).
-					if tbl := s.rateTables[acc.RateGroup]; tbl != nil {
-						rates = tbl
-					}
-				}
-				s.cfgMu.RUnlock()
-				return rates
-			},
-			UserIndexLookup: func(username string) (string, bool) {
-				s.cfgMu.RLock()
-				id, ok := s.userIndex[username]
-				s.cfgMu.RUnlock()
-				return id, ok
-			},
-			RecordEnabled: func() bool { return s.recordEnabled },
-			AsyncCDR:      func() bool { return s.asyncCdr },
+			Emit:            s.evgw.Emit,
+			RateTableFor:    s.cfg.rateTableForAccount,
+			UserIndexLookup: s.cfg.userIndexLookup,
+			RecordEnabled:   func() bool { return s.cfg.recordEnabled },
+			AsyncCDR:        func() bool { return s.asyncCdr },
 			NotifyDialed: func(callID string) {
 				s.advanceOrigination(callID, origDialing, "")
 			},
@@ -580,10 +476,10 @@ func (s *Server) initAppServices() {
 			PublishLowBalance:       s.publishLowBalance,
 			StoreCDR:                s.storeCdr,
 			EnqueueCDR: func(cdr *callcore.CDR) bool {
-				if s.events == nil {
+				if s.evgw.events == nil {
 					return false
 				}
-				return s.events.Enqueue(events.SubjectCDRCompleted, cdr)
+				return s.evgw.events.Enqueue(events.SubjectCDRCompleted, cdr)
 			},
 			PersistSettlement: s.persistSettlement,
 		},
@@ -727,18 +623,14 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Public probe subset: live_calls + liveness only.
-	s.cdrsMu.Lock()
-	cdrCount := len(s.cdrs)
-	s.cdrsMu.Unlock()
+	cdrCount := s.cdrRing.count()
 	writeJSON(w, 200, map[string]any{
 		"live_calls": s.calls.Live(), "cdrs": cdrCount, "note": "full snapshot requires the internal token or an admin/operator key",
 	})
 }
 
 func (s *Server) statsBody() map[string]any {
-	s.cdrsMu.Lock()
-	cdrCount := len(s.cdrs)
-	s.cdrsMu.Unlock()
+	cdrCount := s.cdrRing.count()
 	resp := map[string]any{
 		"live_calls": s.calls.Live(),
 		"cdrs":       cdrCount,
@@ -749,11 +641,11 @@ func (s *Server) statsBody() map[string]any {
 		resp["mode"] = "postgres"
 	}
 	resp["nats"] = "off"
-	if s.events != nil {
-		resp["nats"] = s.events.Mode()
+	if s.evgw.events != nil {
+		resp["nats"] = s.evgw.events.Mode()
 	}
 	resp["webhook"] = "off"
-	if s.events != nil && s.webhookURL != "" {
+	if s.evgw.events != nil && s.webhookURL != "" {
 		resp["webhook"] = "on"
 	}
 	resp["workers"] = s.workerNames
@@ -1073,32 +965,11 @@ func (s *Server) handleCDRList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cdrsMu.Lock()
-	n := len(s.cdrs)
-	// cursor = ring index one past the last returned row (0 = start
-	// from newest). Page i returns [len-cursor-limit, len-cursor).
-	cursor := 0
-	if c := r.URL.Query().Get("cursor"); c != "" {
-		if v, err := json.Number(c).Int64(); err == nil && v >= 0 && int(v) <= n {
-			cursor = int(v)
-		} else {
-			s.cdrsMu.Unlock()
-			httpErrorC(w, 400, "BAD_CURSOR", "cursor out of range")
-			return
-		}
+	out, next, badCursor := s.cdrRing.page(r.URL.Query().Get("cursor"), limit, f)
+	if badCursor {
+		httpErrorC(w, 400, "BAD_CURSOR", "cursor out of range")
+		return
 	}
-	out := make([]*callcore.CDR, 0, limit)
-	for i := n - 1 - cursor; i >= 0 && len(out) < limit; i-- {
-		if !f.match(s.cdrs[i]) {
-			continue
-		}
-		out = append(out, s.cdrs[i])
-	}
-	next := ""
-	if cursor+len(out) < n {
-		next = json.Number(fmt.Sprintf("%d", cursor+len(out))).String()
-	}
-	s.cdrsMu.Unlock()
 	writeJSON(w, 200, map[string]any{"cdrs": out, "items": out, "count": len(out), "next_cursor": next})
 }
 
@@ -1132,7 +1003,7 @@ func requirePATCH(w http.ResponseWriter, r *http.Request) bool {
 // AttachBus wires the event publisher and webhook target onto the
 // server (the cmd layer calls this instead of poking fields).
 func AttachBus(s *Server, pub *events.Publisher, webhookURL string) {
-	s.events = pub
+	s.evgw.events = pub
 	s.webhookURL = webhookURL
 }
 
@@ -1150,8 +1021,8 @@ func Shutdown(s *Server) {
 	for _, c := range s.workers {
 		c.Stop()
 	}
-	if s.events != nil {
-		s.events.Close()
+	if s.evgw.events != nil {
+		s.evgw.events.Close()
 	}
 }
 
@@ -1338,7 +1209,7 @@ func StartWebhookFanout(s *Server) bool {
 	if s.whStore != nil {
 		dsp.SetDeliveryLogger(pgDeliveryLogger{pg: s.pg})
 	}
-	s.whDispatch = dsp
+	s.evgw.whDispatch = dsp
 	// Memory mode: the dispatcher now applies the process-local set
 	// (empty at boot; runtime creates actually deliver since the
 	// mem-subscription fix).
@@ -1363,9 +1234,7 @@ func (s *Server) feedsSpecSetting(ctx context.Context) (string, bool) {
 }
 
 func AttachBlocklistFeeds(s *Server, spec string, ctx context.Context) (stop func()) {
-	s.cfgMu.Lock()
-	s.feedsSpec = spec
-	s.cfgMu.Unlock()
+	s.cfg.setFeedsSpec(spec)
 	return s.restartFeeds(ctx)
 }
 
@@ -1373,9 +1242,10 @@ func AttachBlocklistFeeds(s *Server, spec string, ctx context.Context) (stop fun
 //
 // feedMu serializes the lifecycle (stop, then start): two overlapping
 // admin calls must never leave an orphan loop nobody can stop. The
-// previous loop is stopped OUTSIDE cfgMu on purpose — stop waits for an
-// in-flight fetch, and cfgMu sits on the call-start hot path (the rate
-// table read). Holding it across that wait wedged every INVITE.
+// previous loop is stopped OUTSIDE the config registry lock on purpose
+// — stop waits for an in-flight fetch, and that lock sits on the
+// call-start hot path (the rate table read). Holding it across that
+// wait wedged every INVITE.
 func (s *Server) restartFeeds(ctx context.Context) (stop func()) {
 	s.feedMu.Lock()
 	defer s.feedMu.Unlock()
@@ -1383,10 +1253,7 @@ func (s *Server) restartFeeds(ctx context.Context) (stop func()) {
 		s.feedStop()
 		s.feedStop = nil
 	}
-	s.cfgMu.Lock()
-	s.feedsSpec = strings.TrimSpace(s.feedsSpec)
-	spec := s.feedsSpec
-	s.cfgMu.Unlock()
+	spec := s.cfg.takeFeedsSpecTrimmed()
 	feeds := blocklist.ParseFeedSpec(spec)
 	if len(feeds) == 0 {
 		// Feeds off: drop the feed-sourced entries now instead of
@@ -1455,13 +1322,9 @@ func AttachRedis(s *Server, c *rds.Client) {
 // Invalidated wherever the account set changes (create/delete/bus
 // apply) via dropAccountIndex.
 func (s *Server) sortedAccounts() []*account.Account {
-	s.cfgMu.RLock()
-	if s.accountIndex != nil {
-		out := s.accountIndex
-		s.cfgMu.RUnlock()
+	if out := s.cfg.accountIndexSnapshot(); out != nil {
 		return out
 	}
-	s.cfgMu.RUnlock()
 	all, err := s.store.List()
 	if err != nil || len(all) == 0 {
 		if err != nil {
@@ -1469,14 +1332,8 @@ func (s *Server) sortedAccounts() []*account.Account {
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Username < all[j].Username })
-	s.cfgMu.Lock()
-	s.accountIndex = all
-	s.cfgMu.Unlock()
+	s.cfg.setAccountIndex(all)
 	return all
 }
 
-func (s *Server) dropAccountIndex() {
-	s.cfgMu.Lock()
-	s.accountIndex = nil
-	s.cfgMu.Unlock()
-}
+func (s *Server) dropAccountIndex() { s.cfg.dropAccountIndex() }

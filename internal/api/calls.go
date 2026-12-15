@@ -116,9 +116,7 @@ func (s *Server) callIdentity(w http.ResponseWriter, r *http.Request) (identity,
 // that is already an account id — is returned unchanged; the caller
 // still does the store.Get and owns the 404 semantics.
 func (s *Server) resolveAccountRef(ref string) string {
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[ref]
-	s.cfgMu.RUnlock()
+	mapped, ok := s.cfg.userIndexLookup(ref)
 	if ok {
 		return mapped
 	}
@@ -220,12 +218,7 @@ func (s *Server) handleCallCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	now := time.Now()
-	s.cfgMu.RLock()
-	rates := s.rates
-	if tbl := s.rateTables[acc.RateGroup]; tbl != nil {
-		rates = tbl
-	}
-	s.cfgMu.RUnlock()
+	rates := s.cfg.rateTableForGroup(acc.RateGroup)
 	// Every party the dialler will INVITE must be rateable. Leg A is the
 	// CALLER number — /v1/call/start answers 404 for an unratable
 	// destination, so a precheck that only looked at the callee accepted
@@ -511,10 +504,10 @@ func (s *Server) emitCallState(row *store.CallRow, reason string) {
 // in sync via the bus: the replica that answered POST /v1/calls adds
 // the id inline; peers learn from this subject (and remove on cancel).
 func StartOriginateTracker(s *Server) {
-	if s.events == nil {
+	if s.evgw.events == nil {
 		return
 	}
-	_ = s.events.Subscribe(events.SubjectCallOriginate, func(data []byte) {
+	_ = s.evgw.events.Subscribe(events.SubjectCallOriginate, func(data []byte) {
 		var op struct {
 			Op     string `json:"op"`
 			CallID string `json:"call_id"`

@@ -91,7 +91,7 @@ func TestCallOriginationLifecycle(t *testing.T) {
 		t.Fatalf("cancel ended = %d, want 409", rec.Code)
 	}
 	// CDR exists for the origination call (billed by the normal path).
-	if n := len(s.cdrs); n != 1 {
+	if n := len(s.cdrRing.rows); n != 1 {
 		t.Fatalf("cdrs = %d, want 1", n)
 	}
 }

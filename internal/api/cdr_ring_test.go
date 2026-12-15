@@ -16,15 +16,15 @@ func TestCDRRingCapAndRecency(t *testing.T) {
 	for i := 0; i < maxInMemoryCDRs+100; i++ {
 		s.storeCdr(&callcore.CDR{CallID: fmt.Sprintf("c-%d", i)})
 	}
-	if got := len(s.cdrs); got != maxInMemoryCDRs {
+	if got := len(s.cdrRing.rows); got != maxInMemoryCDRs {
 		t.Fatalf("ring len = %d, want cap %d", got, maxInMemoryCDRs)
 	}
 	// The newest CDRs must be the survivors.
-	if s.cdrs[len(s.cdrs)-1].CallID != "c-10099" {
-		t.Fatalf("newest = %s, want c-10099", s.cdrs[len(s.cdrs)-1].CallID)
+	if s.cdrRing.rows[len(s.cdrRing.rows)-1].CallID != "c-10099" {
+		t.Fatalf("newest = %s, want c-10099", s.cdrRing.rows[len(s.cdrRing.rows)-1].CallID)
 	}
-	if s.cdrs[0].CallID != "c-100" {
-		t.Fatalf("oldest = %s, want c-100 (first 100 dropped)", s.cdrs[0].CallID)
+	if s.cdrRing.rows[0].CallID != "c-100" {
+		t.Fatalf("oldest = %s, want c-100 (first 100 dropped)", s.cdrRing.rows[0].CallID)
 	}
 }
 
@@ -50,7 +50,7 @@ func TestCDRRingConcurrentAccess(t *testing.T) {
 		}
 	}()
 	wg.Wait()
-	if got := len(s.cdrs); got != 1600 {
+	if got := len(s.cdrRing.rows); got != 1600 {
 		t.Fatalf("ring len = %d, want 1600", got)
 	}
 }

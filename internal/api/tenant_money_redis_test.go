@@ -86,9 +86,9 @@ func usernameExists(accs []*account.Account, username string) bool {
 }
 
 func usernameClaimed(s *Server, username string) bool {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	_, ok := s.userIndex[username]
+	s.cfg.mu.RLock()
+	defer s.cfg.mu.RUnlock()
+	_, ok := s.cfg.userIndex[username]
 	return ok
 }
 
@@ -258,12 +258,12 @@ func TestTenantProvisionRejectsUnknownRateGroup(t *testing.T) {
 	s := NewServer()
 	h := MuxFor(s)
 	// A second price book of this tenant exists.
-	s.cfgMu.Lock()
-	s.rateTables = map[string]*rate.Table{
-		"demo":      s.rates,
+	s.cfg.mu.Lock()
+	s.cfg.rateTables = map[string]*rate.Table{
+		"demo":      s.cfg.rates,
 		"wholesale": rate.NewTable([]rate.Rate{{Prefix: "1", Price: money.MustFromYuan(0.001), InitDur: 60, StepDur: 6}}),
 	}
-	s.cfgMu.Unlock()
+	s.cfg.mu.Unlock()
 	key := issueKey(s, acl.RoleTenant, "agent1")
 
 	// A book that does not exist used to be stored as given.
@@ -310,9 +310,9 @@ func TestTenantProvisionRefusesTakenUsername(t *testing.T) {
 		t.Fatalf("provision under a taken SIP username = %d body=%s, want 409", rec.Code, rec.Body.String())
 	}
 	if ghost != "" {
-		s.cfgMu.RLock()
-		mapped := s.userIndex["1000"]
-		s.cfgMu.RUnlock()
+		s.cfg.mu.RLock()
+		mapped := s.cfg.userIndex["1000"]
+		s.cfg.mu.RUnlock()
 		if mapped == ghost {
 			t.Error("refused request still redirected the SIP username to the new child")
 		}
