@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,14 +54,10 @@ func (s *Server) handleTenantCDRStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	key := r.Header.Get("Sec-WebSocket-Key")
-	if key == "" || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		httpError(w, 400, "websocket upgrade required")
-		return
-	}
 	// Resume cursor: ?since=RFC3339 replays that window (PG history or
 	// the memory ring) before attaching to the live feed — a reconnect
-	// no longer silently loses the disconnect window.
+	// no longer silently loses the disconnect window. Parsed before the
+	// (irreversible) hijack so a bad cursor is still a clean 400.
 	var since time.Time
 	if v := r.URL.Query().Get("since"); v != "" {
 		st, perr := time.Parse(time.RFC3339, v)
@@ -72,28 +67,11 @@ func (s *Server) handleTenantCDRStream(w http.ResponseWriter, r *http.Request) {
 		}
 		since = st
 	}
-	hj, ok2 := w.(http.Hijacker)
-	if !ok2 {
-		httpError(w, 500, "hijack unsupported")
-		return
-	}
-	conn, rw, err := hj.Hijack()
-	if err != nil {
-		httpError(w, 500, err.Error())
+	conn, rw, ok := wsHandshake(w, r)
+	if !ok {
 		return
 	}
 	defer conn.Close()
-
-	accept := wsAccept(key)
-	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
-		"Upgrade: websocket\r\nConnection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
-	if _, err := rw.WriteString(resp); err != nil {
-		return
-	}
-	if f := rw.Flush; f != nil {
-		f()
-	}
 
 	// Register a per-tenant CDR tap. The CDR ring append is the hook:
 	// storeCdr is called by both faces, so a channel fed from there

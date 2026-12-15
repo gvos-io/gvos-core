@@ -142,11 +142,6 @@ func (b *BalanceR) Commit(ctx context.Context, token, id string, est, actual mon
 	return nil
 }
 
-// Release cancels a reservation fully (call never connected).
-func (b *BalanceR) Release(ctx context.Context, token, id string, est money.Amount) error {
-	return b.Commit(ctx, token, id, est, 0)
-}
-
 // Get reads the authoritative balance (falls back to memory when the
 // key is missing — pre-seed window).
 func (b *BalanceR) Get(ctx context.Context, id string) (money.Amount, error) {

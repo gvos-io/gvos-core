@@ -11,7 +11,6 @@ package recpipe
 
 import (
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -88,42 +87,6 @@ func hexVal(c byte) (byte, bool) {
 	return 0, false
 }
 
-// MetaEntry is one stream line from the DUX metadata (each SSRC's
-// SDP block tells the legs apart: the A-leg's c= IP is the agent's
-// registration network, the B-leg's goes through the gateway).
-type MetaEntry struct {
-	CallID   string
-	PcapPath string
-	SDP      string
-	Started  string
-}
-
-// ParseMetaExtractsPCAP pulls the pcap reference (first line) of a
-// metadata file — the uploader cross-references output files against
-// it to bind tracks to calls.
-func ParseMetaExtractsPCAP(content string) (pcapPath string, ok bool) {
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasSuffix(line, ".pcap") {
-			return line, true
-		}
-	}
-	return "", false
-}
-
-// ClassifyTrack assigns the agent/user split: rtpengine's A-leg
-// (caller side, SIPp agent in the POC) recorded first; the classifier
-// falls back to file order within a call when metadata labels are
-// absent (known POC limitation, recording-plan §R0).
-func ClassifyTrack(rec Recording, seenForCall map[string]int) Track {
-	n := seenForCall[rec.CallID]
-	seenForCall[rec.CallID] = n + 1
-	if n == 0 {
-		return TrackAgent
-	}
-	return TrackUser
-}
-
 // ObjectKey is the storage key layout: recordings/<yyyy-mm>/<call>/<track>.<fmt>
 func ObjectKey(callID string, track Track, format string, at string) string {
 	month := at
@@ -131,15 +94,4 @@ func ObjectKey(callID string, track Track, format string, at string) string {
 		month = month[:7]
 	}
 	return fmt.Sprintf("recordings/%s/%s/%s.%s", month, callID, track, format)
-}
-
-// LocalPathJoin guards against path traversal in the play endpoint
-// (call-id comes from the request; it must stay inside the output
-// root).
-func LocalPathJoin(root, callID, format string) (string, error) {
-	clean := filepath.Clean(callID)
-	if strings.Contains(clean, "..") || filepath.IsAbs(clean) || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, `\`) {
-		return "", fmt.Errorf("bad call-id path")
-	}
-	return filepath.Join(root, clean+"-"+format), nil
 }

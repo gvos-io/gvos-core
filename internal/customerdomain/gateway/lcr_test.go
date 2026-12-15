@@ -37,9 +37,6 @@ func TestLCRCheapestFirst(t *testing.T) {
 	if len(got) != 2 || got[0].ID != "g-cheap" || got[1].ID != "g-expensive" {
 		t.Fatalf("LCR order = %v", ids(got))
 	}
-	if p := LCRPriority(got, "g-cheap"); p != 0 {
-		t.Errorf("g-cheap prio = %d, want 0", p)
-	}
 }
 
 func TestLCRPrefixScoping(t *testing.T) {

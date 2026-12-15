@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -113,7 +114,7 @@ func (s *Server) handleRateList(w http.ResponseWriter, r *http.Request) {
 		MinDur  int    `json:"min_dur"`
 	}
 	if s.pg != nil {
-		ctx, cancel := contextWithTimeout(r.Context())
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
 		groups := map[string][]rate.Rate{}
 		if group != "" {
@@ -325,10 +326,9 @@ func (s *Server) handleRateQuote(w http.ResponseWriter, r *http.Request) {
 	if req.AccountID != "" {
 		acc, err := s.store.Get(req.AccountID)
 		if err != nil {
-			s.cfgMu.RLock()
-			mapped, ok := s.userIndex[req.AccountID]
-			s.cfgMu.RUnlock()
-			if ok {
+			// Fall back to resolving the reference as a SIP username
+			// (same operator convenience as the {id} routes).
+			if mapped := s.resolveAccountRef(req.AccountID); mapped != req.AccountID {
 				acc, err = s.store.Get(mapped)
 			}
 		}

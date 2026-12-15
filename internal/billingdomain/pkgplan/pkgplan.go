@@ -305,18 +305,6 @@ func (e *Engine) cycleKeyOf(c Cycle) string {
 	return t.Format("2006-01-02")
 }
 
-func roundUp7(p float64) float64 {
-	if p <= 0 {
-		return p
-	}
-	scaled := p * 1e7
-	whole := float64(int64(scaled))
-	if scaled-whole > 1e-9 {
-		whole++
-	}
-	return whole / 1e7
-}
-
 // PackageOf returns the assigned package definition, if any (the
 // package.exhausted webhook payload needs the package identity).
 func (e *Engine) PackageOf(accountID string) (Package, bool) {

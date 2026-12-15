@@ -10,6 +10,7 @@
 package api
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/gvos-io/gvos-core/internal/customerdomain/gateway"
@@ -72,7 +73,7 @@ func TestGatewayBroadcastKeepsTheDirectory(t *testing.T) {
 
 	// The edge's view: the tripped gateway is out of the route set.
 	route := gatewayIDs(payload["gateways"])
-	if containsStr(route, "gw-dead") || !containsStr(route, "gw-live") {
+	if slices.Contains(route, "gw-dead") || !slices.Contains(route, "gw-live") {
 		t.Fatalf("route set = %v, want gw-live only", route)
 	}
 	// Every core replica applies the same payload.
@@ -101,7 +102,7 @@ func TestGatewayBroadcastKeepsTheDirectory(t *testing.T) {
 	if err := s.gatewayApply(payload); err != nil {
 		t.Fatal(err)
 	}
-	if route := gatewayIDs(payload["gateways"]); !containsStr(route, "gw-dead") {
+	if route := gatewayIDs(payload["gateways"]); !slices.Contains(route, "gw-dead") {
 		t.Errorf("unlocked gateway did not return to the route set: %v", route)
 	}
 	if n := s.gws.Count(); n != 2 {

@@ -68,15 +68,3 @@ func LCR(gws []Gateway, dest string, r Rater) []Gateway {
 	}
 	return res
 }
-
-// LCRPriority encodes an ordered list into the broadcast priority
-// field: index in the LCR order (0 first). The edge's
-// "lowest prio wins" selection then reproduces exactly this order.
-func LCRPriority(ordered []Gateway, id string) int {
-	for i, g := range ordered {
-		if g.ID == id {
-			return i
-		}
-	}
-	return len(ordered) // unrouted tail
-}

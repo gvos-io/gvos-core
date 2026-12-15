@@ -183,11 +183,6 @@ func (s *Store) Commit(token string, id string, est, actual money.Amount) error 
 	return nil
 }
 
-// Release cancels a reservation fully (call never connected).
-func (s *Store) Release(token string, id string, est money.Amount) error {
-	return s.Commit(token, id, est, 0)
-}
-
 // AddCredit moves an account's balance by a signed delta under the
 // store lock and returns the new balance (the top-up face: a delta
 // stays correct when a call settle races it, where a read-modify-write

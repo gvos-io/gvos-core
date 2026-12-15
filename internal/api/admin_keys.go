@@ -145,3 +145,13 @@ func BootstrapKey(s *Server) {
 	}
 	s.acl.Add(key)
 }
+
+// NewTestKey mints a key bound to (role, tenant) in the server's acl
+// store and returns the plaintext. Test infrastructure, exported for
+// the SDK e2e test (in-package tests use issueKey).
+func NewTestKey(s *Server, role acl.Role, tenantID string) string {
+	plaintext, prefix, hash := acl.GenerateKey(role)
+	s.keysEverLoaded = true
+	s.acl.Add(acl.Key{ID: prefix, TenantID: tenantID, Role: role, Prefix: prefix, Hash: hash})
+	return plaintext
+}

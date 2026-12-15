@@ -254,32 +254,24 @@ func (d *Deliverer) deliverOnce(ctx context.Context, sub Subscription, subject s
 // schedule. payload is the CONTRACT data (not the envelope — the
 // envelope is built here so seq/timestamp are assigned at delivery
 // time, not publish time). Returns the final attempt count
-// (5 = dead-lettered).
+// (len(schedule) = dead-lettered, 0 = the envelope never marshaled).
 func (d *Deliverer) Deliver(ctx context.Context, sub Subscription, subject string, seq int64, payload any) int {
-	at := time.Now()
-	envelope := Envelope{
-		V:          EnvelopeVersion,
-		Event:      subject,
-		OccurredAt: at.UTC().Format(time.RFC3339Nano),
-		Tenant:     sub.Tenant,
-		Seq:        seq,
-	}
-	if subject == EventCDRCompleted {
-		if d0, err := json.Marshal(payload); err == nil {
-			envelope.Data = json.RawMessage(d0)
-		}
-	} else {
-		// Non-contract events (e.g. internal probes) pass through as
-		// raw data; contract events get their typed projections.
-		if d0, err := json.Marshal(payload); err == nil {
-			envelope.Data = json.RawMessage(d0)
-		}
-	}
-	body, err := json.Marshal(envelope)
+	body, err := buildEnvelope(subject, sub.Tenant, seq, time.Now(), payload)
 	if err != nil {
 		log.Printf("webhook %s marshal: %v", sub.URL, err)
 		return 0
 	}
+	return d.deliverWithRetry(ctx, sub, subject, body)
+}
+
+// deliverWithRetry drives one built body through the whole retry
+// schedule — the single retry implementation (Deliver and the
+// dispatcher's contract-envelope path used to carry two copies). One
+// snapshot of the schedule for the whole loop: reading the live slice
+// per attempt both raced SetBackoff and could change the attempt
+// count mid-delivery. Returns the number of attempts used;
+// len(schedule) means dead-lettered.
+func (d *Deliverer) deliverWithRetry(ctx context.Context, sub Subscription, subject string, body []byte) int {
 	schedule := currentBackoff()
 	for attempt := 1; attempt <= len(schedule); attempt++ {
 		res := d.deliverOnce(ctx, sub, subject, body)
@@ -580,37 +572,16 @@ type envelopeJob struct {
 }
 
 // deliverEnvelope builds the contract envelope with the subscription's
-// secret and drives the retry schedule.
+// secret and drives the retry schedule (deliverWithRetry — the same
+// implementation Deliver uses). Contract-event deliveries ride no PG
+// delivery-log write; the DEAD-LETTERED log line is the ops signal.
 func (dsp *Dispatcher) deliverEnvelope(sub Subscription, event, tenant string, seq int64, data any) {
-	at := time.Now()
-	env := Envelope{V: EnvelopeVersion, Event: event,
-		OccurredAt: at.UTC().Format(time.RFC3339Nano), Tenant: tenant, Seq: seq}
-	if raw, err := json.Marshal(data); err == nil {
-		env.Data = raw
-	}
-	body, err := json.Marshal(env)
+	body, err := buildEnvelope(event, tenant, seq, time.Now(), data)
 	if err != nil {
 		log.Printf("webhook %s envelope marshal: %v", sub.URL, err)
 		return
 	}
-	// One snapshot of the schedule for the whole retry loop: reading
-	// the live slice per attempt both raced SetBackoff and could
-	// change the attempt count mid-delivery.
-	schedule := currentBackoff()
-	for attempt := 1; attempt <= len(schedule); attempt++ {
-		res := dsp.d.deliverOnce(dsp.ctx, sub, event, body)
-		if res.OK {
-			return
-		}
-		delay, more := NextRetry(attempt)
-		if !more {
-			log.Printf("webhook %s DEAD-LETTERED after %d attempts (%s)", sub.URL, attempt, event)
-			return
-		}
-		select {
-		case <-dsp.ctx.Done():
-			return
-		case <-time.After(delay):
-		}
+	if attempts := dsp.d.deliverWithRetry(dsp.ctx, sub, event, body); attempts >= len(currentBackoff()) {
+		log.Printf("webhook %s DEAD-LETTERED after %d attempts (%s)", sub.URL, attempts, event)
 	}
 }

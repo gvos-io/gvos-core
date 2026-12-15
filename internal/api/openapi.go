@@ -268,24 +268,6 @@ func buildOpenAPI() map[string]any {
 			},
 			"schemas": map[string]any{
 				"ErrorEnvelope": errEnvelopeSchema(),
-				"CallStart": map[string]any{
-					"type":     "object",
-					"required": []string{"call_id", "from_user", "to_user"},
-					"properties": map[string]any{
-						"call_id":   map[string]any{"type": "string"},
-						"from_user": map[string]any{"type": "string"},
-						"to_user":   map[string]any{"type": "string"},
-					},
-				},
-				"AXBBind": map[string]any{
-					"type":     "object",
-					"required": []string{"a_number", "b_number"},
-					"properties": map[string]any{
-						"a_number": map[string]any{"type": "string"},
-						"b_number": map[string]any{"type": "string"},
-						"ttl_secs": map[string]any{"type": "integer"},
-					},
-				},
 			},
 		},
 		"paths": paths,

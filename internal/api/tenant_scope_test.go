@@ -176,10 +176,7 @@ func (f *fakeWebhookStore) ListWebhooks(context.Context) ([]store.WebhookRow, er
 	return f.rows, nil
 }
 func (f *fakeWebhookStore) DeleteWebhook(context.Context, string) (int, error) { return 0, nil }
-func (f *fakeWebhookStore) UpdateWebhook(context.Context, string, *string, []string, *bool) (int, error) {
-	return 0, nil
-}
-func (f *fakeWebhookStore) UpdateWebhookTenant(context.Context, string, string, *string, []string, *bool) (int, error) {
+func (f *fakeWebhookStore) UpdateWebhookScoped(context.Context, string, string, bool, *string, []string, *bool) (int, error) {
 	return 0, nil
 }
 func (f *fakeWebhookStore) DeleteWebhookTenant(context.Context, string, string) (int, error) {

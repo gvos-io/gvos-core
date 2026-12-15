@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 
 	"github.com/gvos-io/gvos-core/internal/shared/acl"
 	"testing"
@@ -157,7 +158,7 @@ func TestRateLimitRotatingBearerDoesNotBypass(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		req := httptest.NewRequest("GET", "/v1/admin/rates", nil)
 		req.RemoteAddr = "10.9.9.6:1234"
-		req.Header.Set("Authorization", "Bearer gvos_admin_random"+itoa(i))
+		req.Header.Set("Authorization", "Bearer gvos_admin_random"+strconv.Itoa(i))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code == http.StatusTooManyRequests {

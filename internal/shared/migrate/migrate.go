@@ -31,6 +31,10 @@ type VOSRate struct {
 	Price   float64 // per-minute
 	InitDur int     // first step seconds (60+6 -> 60)
 	StepDur int     // increment seconds (60+6 -> 6)
+	// RateGroup is the optional 费率组 column of the export. Empty when
+	// the file carries no group column; cmdLoad upserts such rows
+	// without a group and the admin API files them under "demo".
+	RateGroup string
 }
 
 // VOSGateway is one row of the VOS gateway export.
@@ -46,6 +50,9 @@ func ParseAccounts(r io.Reader) ([]VOSAccount, []Issue, error) {
 	recs, err := readCSV(r)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(recs) == 0 {
+		return nil, nil, fmt.Errorf("账户导出为空文件（无表头行）")
 	}
 	col, iss := mapHeader(recs[0])
 	idx := func(name string, candidates ...string) int {
@@ -100,6 +107,9 @@ func ParseRates(r io.Reader) ([]VOSRate, []Issue, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if len(recs) == 0 {
+		return nil, nil, fmt.Errorf("费率导出为空文件（无表头行）")
+	}
 	col, iss := mapHeader(recs[0])
 	idx := func(name string, candidates ...string) int {
 		for _, c := range candidates {
@@ -113,6 +123,9 @@ func ParseRates(r io.Reader) ([]VOSRate, []Issue, error) {
 	iPrice := idx("amt", "price", "费率", "价格", "每分钟")
 	iInit := idx("first", "initdur", "init_dur", "init", "首6秒", "首时长")
 	iStep := idx("stepdur", "step_dur", "step", "计费步长", "步长")
+	// Optional group column; must not overlap the price candidates
+	// ("费率" != "费率组": header matching is exact).
+	iGroup := idx("rategroup", "费率组", "费率组名", "rate_group", "组名", "group")
 	if iPrefix < 0 || iPrice < 0 {
 		return nil, iss, fmt.Errorf("费率导出缺少必需列：需要 前缀 和 费率")
 	}
@@ -149,7 +162,10 @@ func ParseRates(r io.Reader) ([]VOSRate, []Issue, error) {
 				step = v
 			}
 		}
-		out = append(out, VOSRate{Prefix: prefix, Price: price, InitDur: init, StepDur: step})
+		out = append(out, VOSRate{
+			Prefix: prefix, Price: price, InitDur: init, StepDur: step,
+			RateGroup: strings.TrimSpace(get(row, iGroup)),
+		})
 	}
 	return out, iss, nil
 }
@@ -159,6 +175,9 @@ func ParseGateways(r io.Reader) ([]VOSGateway, []Issue, error) {
 	recs, err := readCSV(r)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(recs) == 0 {
+		return nil, nil, fmt.Errorf("网关导出为空文件（无表头行）")
 	}
 	col, iss := mapHeader(recs[0])
 	idx := func(name string, candidates ...string) int {
@@ -216,10 +235,17 @@ func Validate(accs []VOSAccount, rates []VOSRate, gws []VOSGateway) ([]Issue, Sn
 			iss = append(iss, Issue{Sev: "error", Msg: fmt.Sprintf("账户 %s 的上级 %s 不存在（孤儿账户）", a.Username, a.Parent)})
 		}
 	}
-	// Rate group referenced but no rates.
-	rgHas := map[string]bool{"default": true, "demo": true}
+	// Rate group referenced but no rates. Build the covered set from
+	// the rate rows: exports without a group column load into the API
+	// default group "demo" (cmdLoad omits `group`; 002_seed.sql seeds
+	// only "demo"), so group-less rows count as demo rows.
+	rgHas := map[string]bool{}
 	for _, r := range rates {
-		_ = r
+		g := r.RateGroup
+		if g == "" {
+			g = "demo"
+		}
+		rgHas[g] = true
 	}
 	for _, a := range accs {
 		if a.RateGroup != "" && !rgHas[a.RateGroup] {
@@ -259,42 +285,10 @@ type Snapshot struct {
 }
 
 func readCSV(r io.Reader) ([][]string, error) {
-	// Excel-style BOM breaks the first header name; strip it.
-	cr := csv.NewReader(&bomStripper{r: r})
+	cr := csv.NewReader(r)
 	cr.TrimLeadingSpace = true
 	cr.FieldsPerRecord = -1 // tolerate ragged rows
 	return cr.ReadAll()
-}
-
-// bomStripper removes a UTF-8 BOM from the head of the stream and
-// replays the buffered head bytes first.
-type bomStripper struct {
-	r    io.Reader
-	done bool   // head check performed
-	head []byte // non-BOM bytes to replay
-}
-
-func (b *bomStripper) Read(p []byte) (int, error) {
-	if !b.done {
-		b.done = true
-		head := make([]byte, 3)
-		n, err := io.ReadFull(b.r, head)
-		if n == 3 && err == nil && string(head) == "\xEF\xBB\xBF" {
-			// BOM: drop it, fall through to the reader.
-		} else {
-			b.head = append(b.head, head[:n]...)
-			if err == io.ErrUnexpectedEOF || err == io.EOF {
-				b.head = append(b.head, head[:n]...)
-				return copy(p, b.head), nil
-			}
-		}
-	}
-	if len(b.head) > 0 {
-		n := copy(p, b.head)
-		b.head = b.head[n:]
-		return n, nil
-	}
-	return b.r.Read(p)
 }
 
 func mapHeader(header []string) (map[string]int, []Issue) {
@@ -302,8 +296,11 @@ func mapHeader(header []string) (map[string]int, []Issue) {
 	var iss []Issue
 	for i, h := range header {
 		// \r matters: CRLF files leave a trailing carriage return that
-		// breaks exact header matching.
-		k := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(h, "\r")))
+		// breaks exact header matching. Excel-style exports also glue a
+		// UTF-8 BOM onto the very first header name; both are cleaned
+		// here, which covers every path a BOM can enter on (the BOM can
+		// only be the leading bytes of the stream = first header cell).
+		k := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(h, "\ufeff"), "\r")))
 		if _, dup := m[k]; dup {
 			iss = append(iss, Issue{Sev: "warn", Msg: fmt.Sprintf("表头 %q 重复", h)})
 		}

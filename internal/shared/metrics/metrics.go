@@ -17,8 +17,9 @@ import (
 
 // Registry holds every metric the process exports. A single process
 // registry is the expected shape; NewRegistry exists for tests.
+// Value mutation and map access are serialized by the package-level
+// metricsMu (one lock for every registry keeps the code trivial).
 type Registry struct {
-	mu         sync.Mutex
 	counters   map[string]*Counter
 	gauges     map[string]*Gauge
 	histograms map[string]*Histogram
@@ -90,10 +91,10 @@ func (h *Histogram) Observe(v float64) {
 func (h *Histogram) write(b *strings.Builder, name, help string) {
 	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name)
 	for i, bound := range h.bounds {
-		fmt.Fprintf(b, "%s_bucket{le=\"%s\"} %d\n", name, formatFloat(bound), h.counts[i])
+		fmt.Fprintf(b, "%s_bucket{le=\"%s\"} %d\n", name, fmt.Sprintf("%g", bound), h.counts[i])
 	}
 	fmt.Fprintf(b, "%s_bucket{le=\"+Inf\"} %d\n", name, h.count)
-	fmt.Fprintf(b, "%s_sum %s\n", name, formatFloat(h.sum))
+	fmt.Fprintf(b, "%s_sum %s\n", name, fmt.Sprintf("%g", h.sum))
 	fmt.Fprintf(b, "%s_count %d\n", name, h.count)
 }
 
@@ -101,11 +102,6 @@ func (h *Histogram) write(b *strings.Builder, name, help string) {
 // keeps the registry code trivial; contention is irrelevant at the
 // rates this platform exposes (per-call, not per-packet).
 var metricsMu sync.Mutex
-
-func formatFloat(v float64) string {
-	s := fmt.Sprintf("%g", v)
-	return s
-}
 
 // Counter registers (or returns) a named counter. Names must be valid
 // Prometheus metric names ([a-zA-Z_:][a-zA-Z0-9_:]*); a duplicate
@@ -164,11 +160,11 @@ func (r *Registry) Render() string {
 	for _, n := range names {
 		help := r.helps[n]
 		if c, ok := r.counters[n]; ok {
-			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %s\n", n, help, n, n, formatFloat(c.value()))
+			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %s\n", n, help, n, n, fmt.Sprintf("%g", c.value()))
 			continue
 		}
 		if g, ok := r.gauges[n]; ok {
-			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", n, help, n, n, formatFloat(g.value()))
+			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", n, help, n, n, fmt.Sprintf("%g", g.value()))
 			continue
 		}
 		if h, ok := r.histograms[n]; ok {

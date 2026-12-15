@@ -151,17 +151,16 @@ func TestInsertCDRAndLedger(t *testing.T) {
 		Price:      money.MustFromYuan(0.05),
 		Release:    "normal",
 	}
-	inserted, err := pg.InsertCDR(ctx, cdr)
+	// The production settle path: CDR + ledger row in one transaction
+	// (deductCredit=false: this test must not touch accounts.credit).
+	inserted, err := pg.InsertCDRWithSettle(ctx, cdr, money.MustFromYuan(9.945), false)
 	if err != nil || !inserted {
 		t.Fatalf("insert: inserted=%v err=%v", inserted, err)
 	}
 	// Idempotent under redelivery: the same CDR again finds the unique
 	// index (uq_cdr_call) and reports no new row.
-	if again, err := pg.InsertCDR(ctx, cdr); err != nil || again {
+	if again, err := pg.InsertCDRWithSettle(ctx, cdr, money.MustFromYuan(9.945), false); err != nil || again {
 		t.Fatalf("redelivery insert: again=%v err=%v (want false, nil)", again, err)
-	}
-	if err := pg.AppendLedger(ctx, cdr.AccountID, -cdr.Cost, money.MustFromYuan(9.945), "call-settle", cdr.CallID); err != nil {
-		t.Fatal(err)
 	}
 	if err := pg.AppendAudit(ctx, "00000000-0000-0000-0000-000000000001", "tester",
 		"create", "cdr", cdr.CallID, nil, map[string]any{"cost": cdr.Cost}); err != nil {
@@ -177,6 +176,17 @@ func TestInsertCDRAndLedger(t *testing.T) {
 	}
 	if cost != 0.055 {
 		t.Errorf("cdr cost roundtrip = %v, want 0.055", cost)
+	}
+	// The settle transaction wrote exactly one ledger row; NUMERIC(18,7)
+	// comes back as a 7-decimal string, so compare as money.
+	var ledRows int
+	var ledBal string
+	if err := pg.pool.QueryRow(ctx,
+		`SELECT count(*)::int, min(balance)::text FROM balance_ledger WHERE call_id = $1`, cdr.CallID).Scan(&ledRows, &ledBal); err != nil {
+		t.Fatalf("read back ledger: %v", err)
+	}
+	if ledRows != 1 || !sameYuan(t, ledBal, money.MustFromYuan(9.945)) {
+		t.Errorf("ledger rows = %d balance = %s, want 1 / 9.9450000", ledRows, ledBal)
 	}
 }
 

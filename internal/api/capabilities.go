@@ -19,13 +19,7 @@ func (s *Server) handleAccountTree(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[id]
-	s.cfgMu.RUnlock()
-	if ok {
-		id = mapped
-	}
+	id := s.resolveAccountRef(r.PathValue("id"))
 	chain, err := s.store.Chain(id)
 	if err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+id)
@@ -41,13 +35,7 @@ func (s *Server) handleAccountLive(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[id]
-	s.cfgMu.RUnlock()
-	if ok {
-		id = mapped
-	}
+	id := s.resolveAccountRef(r.PathValue("id"))
 	acc, err := s.store.Get(id)
 	if err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+id)
@@ -105,12 +93,7 @@ func (s *Server) handleRoutePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	group := "demo"
 	if req.AccountID != "" {
-		s.cfgMu.RLock()
-		mapped, ok := s.userIndex[req.AccountID]
-		s.cfgMu.RUnlock()
-		if ok {
-			req.AccountID = mapped
-		}
+		req.AccountID = s.resolveAccountRef(req.AccountID)
 		if acc, err := s.store.Get(req.AccountID); err == nil && acc.RateGroup != "" {
 			group = acc.RateGroup
 		}

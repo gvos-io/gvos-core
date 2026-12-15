@@ -179,7 +179,7 @@ func (r *lcrRater) BestRate(group, dest string) *money.Amount {
 	tbl, ok := r.cache[group]
 	if !ok {
 		if r.s.pg != nil {
-			ctx, cancel := contextWithTimeoutDuration(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if t, err := r.s.pg.LoadRates(ctx, group); err == nil {
 				tbl = t
@@ -209,7 +209,7 @@ func (r *lcrRater) BestRate(group, dest string) *money.Amount {
 // database (authoritative); memory mode rebuilds from rateList.
 func (s *Server) rebuildRates() {
 	if s.pg != nil {
-		ctx, cancel := contextWithTimeoutDuration(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if groups, err := s.pg.LoadRateGroups(ctx); err == nil {
 			rows, rerr := s.pg.LoadRateRows(ctx, "demo")
@@ -903,7 +903,6 @@ func MuxFor(s *Server) http.Handler {
 	mux.HandleFunc("GET /v1/tenant/cdr-stream", s.handleTenantCDRStream)
 
 	// Recording pipeline (R2/R3).
-	// Recording pipeline (R2/R3).
 	mux.HandleFunc("GET /v1/recording/{call_id}", s.handleRecordingList)
 	mux.HandleFunc("GET /v1/recording/{call_id}/{track}", s.handleRecordingPlay)
 	mux.HandleFunc("DELETE /v1/recording/{call_id}/{track}", s.handleRecordingDelete)
@@ -1048,18 +1047,6 @@ func requirePATCH(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func roundUp7f(p float64) float64 {
-	if p <= 0 {
-		return p
-	}
-	scaled := p * 1e7
-	whole := float64(int64(scaled))
-	if scaled-whole > 1e-9 {
-		whole++
-	}
-	return whole / 1e7
-}
-
 // AttachBus wires the event publisher and webhook target onto the
 // server (the cmd layer calls this instead of poking fields).
 func AttachBus(s *Server, pub *events.Publisher, webhookURL string) {
@@ -1141,19 +1128,6 @@ func StartRecordingPipeline(s *Server, ctx context.Context) (stop func()) {
 		return func() {}
 	}
 	return s.recpipe.Run(ctx, 5*time.Second)
-}
-
-// routeRatesLegacy: old verb route (POST=upsert, GET=list) kept for
-// the deprecation window.
-func (s *Server) routeRatesLegacy(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodPost:
-		s.handleRateUpsert(w, r)
-	case http.MethodGet:
-		s.handleRateList(w, r)
-	default:
-		httpError(w, 405, "POST or GET")
-	}
 }
 
 // lcrGateways returns the broadcast gateway array with the LCR order

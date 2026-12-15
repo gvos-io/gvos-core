@@ -116,17 +116,6 @@ func (s *Store) Resolve(x string) (*Binding, bool) {
 	return bd, true
 }
 
-// RevokeByID deactivates by binding id (returns 1 when revoked).
-func (s *Store) RevokeByID(id string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if bd, ok := s.byID[id]; ok && bd.Active {
-		bd.Active = false
-		return 1
-	}
-	return 0
-}
-
 // RevokeByX deactivates by virtual number.
 func (s *Store) RevokeByX(x string) int {
 	s.mu.Lock()
@@ -180,21 +169,4 @@ func (s *Store) Restore(list []Binding) {
 			s.serial = int64(n)
 		}
 	}
-}
-
-// Sweep drops inactive/expired bindings from the maps (Resolve only
-// deactivates lazily, so dead entries would otherwise accumulate for
-// the life of the process). Returns the number removed.
-func (s *Store) Sweep() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	removed := 0
-	for x, bd := range s.byX {
-		if !bd.Active || !time.Now().Before(bd.ExpireAt) {
-			delete(s.byX, x)
-			delete(s.byID, bd.ID)
-			removed++
-		}
-	}
-	return removed
 }

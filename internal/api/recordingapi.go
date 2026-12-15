@@ -194,8 +194,8 @@ func (s *Server) recordingCallInScope(r *http.Request, tenantID, callID string) 
 }
 
 // DELETE /v1/recording/{call_id}/{track}: removes the track row AND
-// its storage object (S3 backend: Presigner/Deleter face when
-// implemented; LocalFS: resolved against the archive root).
+// its storage object (every Storage backend implements Delete;
+// LocalFS resolves against the archive root, S3 against the bucket).
 func (s *Server) handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
@@ -212,17 +212,15 @@ func (s *Server) handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	// Storage delete is best-effort: a lost file must not pin the row.
 	if s.recStore != nil {
-		if d, ok := s.recStore.(recpipe.Deleter); ok {
-			key := objectKey
-			if strings.HasPrefix(locator, "s3://") {
-				// s3://bucket/key → key
-				if i := strings.Index(locator[5:], "/"); i >= 0 {
-					key = locator[5+i+1:]
-				}
+		key := objectKey
+		if strings.HasPrefix(locator, "s3://") {
+			// s3://bucket/key → key
+			if i := strings.Index(locator[5:], "/"); i >= 0 {
+				key = locator[5+i+1:]
 			}
-			if derr := d.Delete(r.Context(), key); derr != nil {
-				log.Printf("recording storage delete failed (%s/%s): %v", callID, track, derr)
-			}
+		}
+		if derr := s.recStore.Delete(r.Context(), key); derr != nil {
+			log.Printf("recording storage delete failed (%s/%s): %v", callID, track, derr)
 		}
 	}
 	if n, err := s.pg.DeleteRecordingRow(r.Context(), callID, track); err != nil {
@@ -266,9 +264,7 @@ func (s *Server) startRecordingRetention() {
 			removed := 0
 			for _, r := range rows {
 				if s.recStore != nil {
-					if d, ok := s.recStore.(recpipe.Deleter); ok {
-						_ = d.Delete(cctx, r.ObjectKey)
-					}
+					_ = s.recStore.Delete(cctx, r.ObjectKey)
 				}
 				removed++
 			}

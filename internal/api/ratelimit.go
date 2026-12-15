@@ -130,8 +130,8 @@ func (s *Server) withRateLimit(next http.Handler) http.Handler {
 		}
 		if !rl.allow(key, now) {
 			retry := int(math.Ceil(1 / rps))
-			w.Header().Set("Retry-After", itoa(retry))
-			httpErrorC(w, 429, "RATE_LIMITED", "too many requests; retry after "+itoa(retry)+"s")
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			httpErrorC(w, 429, "RATE_LIMITED", "too many requests; retry after "+strconv.Itoa(retry)+"s")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -180,8 +180,4 @@ func envFloat(name string, def float64) float64 {
 		return v
 	}
 	return def
-}
-
-func itoa(n int) string {
-	return strconv.Itoa(n)
 }

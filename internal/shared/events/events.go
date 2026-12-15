@@ -7,7 +7,7 @@
 //     CDR persistence: log loudly, carry on);
 //   - broadcast (Subscribe): config-change fan-out so every gv-core
 //     replica rebuilds its snapshot instantly;
-//   - request/reply (Respond/RequestAsync): async service calls such
+//   - request/reply (Respond): async service calls such
 //     as teardown dispatch;
 //   - work queue (NewDurableConsumer): JetStream durable pull
 //     consumers with competing workers and at-least-once delivery —
@@ -75,9 +75,10 @@ const (
 // Edge-alias subjects: the same events mirrored under dot-free names.
 // The Kamailio nats module's event_route lexer token
 // ([a-zA-Z][0-9a-zA-Z-]*(":"[...])+) cannot express dotted subjects,
-// so the signaling edge subscribes to these aliases instead. EmitEdge
-// (used by emitEdge below) dual-publishes so both audiences see one
-// message; the aliases stay outside streamSubjects (the dotted
+// so the signaling edge subscribes to these aliases instead. The API
+// layer's emit helper (Server.emit in internal/api/server.go)
+// dual-publishes the canonical subject and its alias so both audiences
+// see one message; the aliases stay outside streamSubjects (the dotted
 // originals are the persisted, canonical stream records).
 const (
 	SubjectEdgeCfgReload = "gvos-edge-cfg"  // alias of gvos.cfg.reload
@@ -275,7 +276,7 @@ func New(url string) (*Publisher, error) {
 }
 
 // NewWithPoster builds a publisher on a custom transport (test seam).
-// Interaction mechanisms (Subscribe/Respond/RequestAsync/consumers)
+// Interaction mechanisms (Subscribe/Respond/consumers)
 // are unavailable here: nc/js are nil and the methods no-op.
 func NewWithPoster(p Poster) *Publisher {
 	pub := &Publisher{
@@ -583,46 +584,6 @@ func (p *Publisher) Respond(subject string, fn func(req []byte) []byte) error {
 		inbox <- m
 	})
 	return err
-}
-
-// RequestAsync sends a request and delivers the first reply (or a
-// timeout error) to onReply on its own goroutine — the caller keeps
-// running without waiting. Request subjects must live outside the
-// stream domains (gvos.svc.*): a stream-covered request would collect
-// the server's PubAck on the inbox instead of the responder's answer.
-// Returns false when no transport is available (stub mode): callers
-// treat that as "dispatch skipped".
-func (p *Publisher) RequestAsync(subject string, payload any, timeout time.Duration, onReply func(reply []byte, err error)) bool {
-	if p.nc == nil {
-		return false
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("NATS request marshal failed (%s): %v", subject, err)
-		return false
-	}
-	inbox := nats.NewInbox()
-	ch := make(chan *nats.Msg, 1)
-	sub, err := p.nc.ChanSubscribe(inbox, ch)
-	if err != nil {
-		log.Printf("NATS request subscribe failed (%s): %v", subject, err)
-		return false
-	}
-	if err := p.nc.PublishRequest(subject, inbox, data); err != nil {
-		_ = sub.Unsubscribe()
-		log.Printf("NATS request publish failed (%s): %v", subject, err)
-		return false
-	}
-	go func() {
-		defer sub.Unsubscribe()
-		select {
-		case m := <-ch:
-			onReply(m.Data, nil)
-		case <-time.After(timeout):
-			onReply(nil, errors.New("nats request timeout after "+timeout.String()))
-		}
-	}()
-	return true
 }
 
 // Handler processes one consumed message. Returning nil acks (the

@@ -19,8 +19,9 @@ import (
 	"github.com/gvos-io/gvos-core/internal/shared/rds"
 )
 
-// ledgerSetup wires a Manager onto a miniredis-backed AdmissionR.
-func ledgerSetup(t *testing.T) (*Manager, *account.Store, *AdmissionR) {
+// ledgerSetup wires a Manager onto a miniredis-backed AdmissionR and
+// returns the raw client so tests can observe the ledger ZSETs.
+func ledgerSetup(t *testing.T) (*Manager, *account.Store, *rds.Client) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	c, err := rds.New("redis://" + mr.Addr())
@@ -35,15 +36,14 @@ func ledgerSetup(t *testing.T) (*Manager, *account.Store, *AdmissionR) {
 	adm := NewAdmissionR(c)
 	m := NewManager(store, nil, time.Second)
 	m.SetAdmissionLedger(adm)
-	return m, store, adm
+	return m, store, c
 }
 
 // A reserve failure after admission must roll the ledger
-// registration back: LiveConcurrent drops to zero, so the next start
+// registration back: the chain ZSETs drop to zero, so the next start
 // is not blocked by a phantom call.
 func TestStartReserveFailureRollsBackLedger(t *testing.T) {
-	m, store, adm := ledgerSetup(t)
-	ctx := context.Background()
+	m, store, c := ledgerSetup(t)
 
 	// Drain the account after setup: reserve must fail, admission
 	// must have registered, and the rollback must clear it.
@@ -51,10 +51,10 @@ func TestStartReserveFailureRollsBackLedger(t *testing.T) {
 	if err := m.Start("c1", "user-a", "86", entry2(), 60, false); err == nil {
 		t.Fatal("reserve on zero balance must fail")
 	}
-	if n, _ := adm.LiveConcurrent(ctx, "user-a"); n != 0 {
+	if n := zcardLive(t, c, "user-a"); n != 0 {
 		t.Fatalf("ledger live = %d after rollback, want 0", n)
 	}
-	if n, _ := adm.LiveConcurrent(ctx, "agent"); n != 0 {
+	if n := zcardLive(t, c, "agent"); n != 0 {
 		t.Fatalf("ancestor ledger live = %d after rollback, want 0", n)
 	}
 	// The map never saw the call either.
@@ -67,7 +67,7 @@ func TestStartReserveFailureRollsBackLedger(t *testing.T) {
 	if err := m.Start("c2", "user-a", "86", entry2(), 60, false); err != nil {
 		t.Fatalf("restart after rollback: %v", err)
 	}
-	if n, _ := adm.LiveConcurrent(ctx, "user-a"); n != 1 {
+	if n := zcardLive(t, c, "user-a"); n != 1 {
 		t.Fatalf("ledger live = %d, want 1", n)
 	}
 }
@@ -75,14 +75,13 @@ func TestStartReserveFailureRollsBackLedger(t *testing.T) {
 // End must remove the registration from every chain key (the EndChain
 // round trip now runs outside the map lock; the effect is the same).
 func TestEndClearsLedgerChain(t *testing.T) {
-	m, _, adm := ledgerSetup(t)
-	ctx := context.Background()
+	m, _, c := ledgerSetup(t)
 
 	if err := m.Start("c1", "user-a", "86", entry2(), 60, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"user-a", "agent"} {
-		if n, _ := adm.LiveConcurrent(ctx, id); n != 1 {
+		if n := zcardLive(t, c, id); n != 1 {
 			t.Fatalf("%s live = %d before end, want 1", id, n)
 		}
 	}
@@ -90,7 +89,7 @@ func TestEndClearsLedgerChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"user-a", "agent"} {
-		if n, _ := adm.LiveConcurrent(ctx, id); n != 0 {
+		if n := zcardLive(t, c, id); n != 0 {
 			t.Fatalf("%s live = %d after end, want 0", id, n)
 		}
 	}
@@ -99,8 +98,7 @@ func TestEndClearsLedgerChain(t *testing.T) {
 // Manager-level oversell regression: goroutines racing the cap edge
 // through the full Start path (admit + reserve + map insert).
 func TestStartLedgerOversell(t *testing.T) {
-	m, store, adm := ledgerSetup(t)
-	ctx := context.Background()
+	m, store, c := ledgerSetup(t)
 	store.Put(&account.Account{ID: "agent", ParentID: "tenant", Credit: 1e9, RateGroup: "g", Concurrent: 5})
 	store.Put(&account.Account{ID: "user-a", ParentID: "agent", Credit: 1e9, RateGroup: "g", Concurrent: 5})
 
@@ -117,10 +115,10 @@ func TestStartLedgerOversell(t *testing.T) {
 	if m.Live() != 5 {
 		t.Fatalf("manager live = %d, want exactly 5", m.Live())
 	}
-	if n, _ := adm.LiveConcurrent(ctx, "user-a"); n != 5 {
+	if n := zcardLive(t, c, "user-a"); n != 5 {
 		t.Fatalf("ledger live = %d, want 5", n)
 	}
-	if n, _ := adm.LiveConcurrent(ctx, "agent"); n != 5 {
+	if n := zcardLive(t, c, "agent"); n != 5 {
 		t.Fatalf("ancestor ledger live = %d, want 5", n)
 	}
 }
@@ -141,15 +139,14 @@ func (balanceRefusal) GetBalance(ctx context.Context, id string) (money.Amount, 
 }
 
 func TestStartAuthorityFailureRollsBackLedger(t *testing.T) {
-	m, store, adm := ledgerSetup(t)
+	m, store, c := ledgerSetup(t)
 	m.SetBalanceAuthority(balanceRefusal{})
-	ctx := context.Background()
 	_ = store
 
 	if err := m.Start("c1", "user-a", "86", entry2(), 60, false); err == nil {
 		t.Fatal("authority failure must refuse the call")
 	}
-	if n, _ := adm.LiveConcurrent(ctx, "user-a"); n != 0 {
+	if n := zcardLive(t, c, "user-a"); n != 0 {
 		t.Fatalf("ledger live = %d, want 0 (rollback ran)", n)
 	}
 }

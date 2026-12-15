@@ -144,16 +144,10 @@ func (l *List) Snapshot() []Entry {
 	return out
 }
 
-// StaticSnapshot returns the permanent entries — the API-owned set,
-// which carries no TTL. Feed entries always have one, so this is the
-// part of the list a feed refresh must carry forward untouched.
-func (l *List) StaticSnapshot() []Entry {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.staticLocked()
-}
-
-// staticLocked is StaticSnapshot with the caller holding l.mu.
+// staticLocked returns the permanent entries — the API-owned set,
+// which carries no TTL (feed entries always have one) — with the
+// caller holding l.mu: this is the part of the list a feed refresh
+// must carry forward untouched.
 func (l *List) staticLocked() []Entry {
 	var out []Entry
 	keep := func(e Entry) {

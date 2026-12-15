@@ -6,7 +6,6 @@ package rate
 import (
 	"fmt"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
-	"sort"
 )
 
 // Interval is one rating period within a week.
@@ -42,7 +41,6 @@ type Entry struct {
 // Table holds a prefix set for one rate group.
 type Table struct {
 	entries   map[string][]Rate // prefix -> variants (base + time windows)
-	sorted    []string          // descending, kept for debugging/iteration
 	maxPrefix int               // longest prefix in the table
 }
 
@@ -55,18 +53,7 @@ func NewTable(rates []Rate) *Table {
 			maxP = len(r.Prefix)
 		}
 	}
-	ps := make([]string, 0, len(m))
-	for p := range m {
-		ps = append(ps, p)
-	}
-	// Descending length so iteration order is deterministic.
-	sort.Slice(ps, func(i, j int) bool {
-		if len(ps[i]) != len(ps[j]) {
-			return len(ps[i]) > len(ps[j])
-		}
-		return ps[i] < ps[j]
-	})
-	return &Table{entries: m, sorted: ps, maxPrefix: maxP}
+	return &Table{entries: m, maxPrefix: maxP}
 }
 
 // Lookup returns the rate entry in effect for the number at the given

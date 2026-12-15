@@ -68,7 +68,7 @@ func TestMediaStreamEndToEnd(t *testing.T) {
 			acceptLine = h
 		}
 	}
-	want := wsAccept(keyB64)
+	want := mediastream.AcceptKey(keyB64)
 	got := bytes.TrimSpace(bytes.SplitN([]byte(acceptLine), []byte(": "), 2)[1])
 	if string(got) != want {
 		t.Fatalf("accept key: %s want %s", got, want)

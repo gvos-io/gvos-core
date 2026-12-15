@@ -189,6 +189,10 @@ func (s *Server) handleIPAllow(w http.ResponseWriter, r *http.Request) {
 // peer replicas and the Kamailio htable mirror. Full-array payloads
 // make replay idempotent.
 
+// ipAllowPayload builds the ip_allowlist broadcast: the rule array for
+// audit/replicas plus the pre-joined CIDR lists the Kamailio edge
+// consumes directly (its jansson path notation cannot index arrays
+// with dynamic variables).
 func ipAllowPayload(rules []ipallow.Rule) map[string]any {
 	var allows, denies string
 	for _, ru := range rules {
@@ -295,12 +299,6 @@ func (s *Server) handleIPAllowDelete(w http.ResponseWriter, r *http.Request) {
 	// rebroadcaster to heal the drift.
 	s.emit(events.SubjectCfgReload, ipAllowPayload(kept))
 	writeJSON(w, 200, map[string]any{"removed": id})
-}
-
-// handleIPAllowLegacy deprecates POST /v1/admin/ipallow (body-flag
-// semantics) during the migration window.
-func (s *Server) handleIPAllowLegacy(w http.ResponseWriter, r *http.Request) {
-	s.handleIPAllow(w, r)
 }
 
 // handleBlocklistSources serves GET /v1/admin/blocklist-sources:

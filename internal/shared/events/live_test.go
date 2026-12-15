@@ -20,8 +20,9 @@ func testURL() string {
 	return os.Getenv("GVOS_TEST_NATS_URL")
 }
 
-// TestLiveRequestReply: Respond serves a request and RequestAsync
-// receives the reply on its goroutine without error.
+// TestLiveRequestReply: Respond serves a request. The request side is
+// a raw NATS connection (the package exposes no request helper —
+// production callers such as Kamailio issue nats.Request themselves).
 func TestLiveRequestReply(t *testing.T) {
 	url := testURL()
 	if url == "" {
@@ -38,26 +39,19 @@ func TestLiveRequestReply(t *testing.T) {
 		t.Fatalf("Respond: %v", err)
 	}
 
-	done := make(chan error, 1)
-	var reply []byte
-	if !p.RequestAsync("gvos.test.svc", "ping", 5*time.Second, func(r []byte, err error) {
-		reply = r
-		done <- err
-	}) {
-		t.Fatal("RequestAsync returned false on a live transport")
+	nc, err := nats.Connect(url, nats.Name("gvos-reqreply-client"))
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
 	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("request failed: %v", err)
-		}
-		// Payloads travel as JSON, so "ping" arrives quoted; the
-		// responder echoes the raw request bytes back.
-		if string(reply) != `echo:"ping"` {
-			t.Errorf("reply = %s, want echo:\"ping\"", reply)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("no reply within window")
+	defer nc.Close()
+	// Payloads travel as JSON, so "ping" arrives quoted; the responder
+	// echoes the raw request bytes back.
+	m, err := nc.Request("gvos.test.svc", []byte(`"ping"`), 5*time.Second)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if string(m.Data) != `echo:"ping"` {
+		t.Errorf("reply = %s, want echo:\"ping\"", m.Data)
 	}
 }
 

@@ -92,8 +92,14 @@ func (u *Uploader) processOne(ctx context.Context, name string) (bool, error) {
 	}
 
 	rec := Recording{CallID: callID, LocalPath: local, SizeBytes: st.Size()}
-	// Peek track without advancing: failed uploads must not flip
-	// agent/user on the next retry.
+	// The agent/user split is classified INLINE here on purpose (the
+	// old exported ClassifyTrack helper advanced the counter on read,
+	// which flipped the leg labels after a failed upload): peek the
+	// per-call counter WITHOUT advancing it — rtpengine's A-leg
+	// (caller side) records first, file order within a call is the
+	// fallback classifier (known POC limitation, recording-plan §R0)
+	// — and seenForCall only advances below, after upload+index
+	// succeeded, so a retry keeps the same track.
 	n := u.seenForCall[callID]
 	if n == 0 {
 		rec.Track = TrackAgent

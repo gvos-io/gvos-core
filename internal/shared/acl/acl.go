@@ -1,10 +1,13 @@
 // Package acl is the API-key access-control layer: keys bind
 // (tenant, role) and replace the Phase A constant admin token.
 //
-// The in-memory Store here is the demo/test implementation; PG mode
-// swaps in a table-backed Store with the same interface (api-roadmap
-// Phase B, migration 009). Key material is stored as SHA-256 only —
-// the plaintext is shown exactly once at creation time.
+// The in-memory Store is the only implementation and the hot auth
+// path always reads it (zero IO). PG mode is a durability layer
+// around this same Store, not a swap: keys write through to the
+// api_keys table (api-roadmap Phase B, migration 009), reload into
+// the Store at boot, and converge across replicas via the cfg.reload
+// "keys" broadcast. Key material is stored as SHA-256 only — the
+// plaintext is shown exactly once at creation time.
 package acl
 
 import (
@@ -38,7 +41,8 @@ type Key struct {
 	LastUsed  *time.Time
 }
 
-// Store is the key registry (in-memory demo impl; PG impl same shape).
+// Store is the key registry: the single in-memory implementation; PG
+// mode persists keys in api_keys and reloads them into this Store.
 type Store struct {
 	mu   sync.RWMutex
 	keys map[string]*Key // hash -> key

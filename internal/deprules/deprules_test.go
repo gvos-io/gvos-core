@@ -50,24 +50,25 @@ var forbidden = map[string][]string{
 		"github.com/gvos-io/gvos-core/internal/callcore",
 		"github.com/gvos-io/gvos-core/internal/api",
 	},
-	"github.com/gvos-io/gvos-core/internal/shared/recpipe": {
+	"github.com/gvos-io/gvos-core/internal/recpipe": {
 		"github.com/gvos-io/gvos-core/internal/api",
 	},
 }
 
 func TestForbiddenDependencyEdges(t *testing.T) {
 	for from, denied := range forbidden {
-		// Directory namespaces need the /... pattern; cmd mains list
-		// the package itself.
+		// Directory namespaces need the /... pattern.
 		pattern := from + "/..."
-		if strings.HasSuffix(from, "cmd/gvos-core") {
-			pattern = from
-		}
 		// Direct imports only (.Imports), never the transitive closure.
 		cmd := exec.Command("go", "list", "-f", "{{.ImportPath}} {{join .Imports \" \"}}", pattern)
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("go list %s: %v", pattern, err)
+		}
+		// go list exits 0 with only a stderr warning when a pattern
+		// matches nothing, which would silently disable the rule.
+		if strings.TrimSpace(string(out)) == "" {
+			t.Fatalf("go list %s matched no packages: rule would never fire", pattern)
 		}
 		for _, line := range strings.Split(string(out), "\n") {
 			parts := strings.SplitN(strings.TrimSpace(line), " ", 2)

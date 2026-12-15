@@ -1,7 +1,7 @@
-// Restore/Sweep coverage: boot load from PG (migration 014) and the
-// hourly dead-row sweep. Restore must be replace-not-merge, skip
-// ref-less rows, and advance the serial past restored ids so new
-// allocations cannot collide with restored ones.
+// Restore coverage: boot load from PG (migration 014). Restore must
+// be replace-not-merge, skip ref-less rows, and advance the serial
+// past restored ids so new allocations cannot collide with restored
+// ones.
 package axb
 
 import (
@@ -48,26 +48,5 @@ func TestRestoreReplaceSkipReflessAndSerial(t *testing.T) {
 	}
 	if bd.ID == "axb-7" || bd.ID == "axb-3" {
 		t.Fatalf("new bind id %q collides with a restored id", bd.ID)
-	}
-}
-
-func TestSweepDropsDeadBindings(t *testing.T) {
-	s := NewStore()
-	past := time.Now().Add(-time.Hour)
-	future := time.Now().Add(time.Hour)
-	s.Restore([]Binding{
-		{ID: "axb-1", XNumber: "9000000011", ANumber: "13800000011", BNumber: "13900000011", ExpireAt: past, Active: true},   // expired
-		{ID: "axb-2", XNumber: "9000000012", ANumber: "13800000012", BNumber: "13900000012", ExpireAt: future, Active: true}, // live
-	})
-	// Restore skips nothing here (both have refs) but expired stays
-	// invisible via Resolve/List; Sweep physically drops it.
-	if s.Sweep() != 1 {
-		t.Fatalf("sweep removed != 1")
-	}
-	if s.Sweep() != 0 {
-		t.Fatal("sweep not idempotent")
-	}
-	if got := s.Count(); got != 1 {
-		t.Fatalf("count after sweep = %d, want 1", got)
 	}
 }

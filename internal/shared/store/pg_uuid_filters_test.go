@@ -34,11 +34,11 @@ func TestQueryFacesUseUUIDFilters(t *testing.T) {
 		StartTime: now, AnswerTime: now.Add(2 * time.Second), Duration: 30,
 		BilledSecs: 30, Cost: money.MustFromYuan(0.05), Release: "normal", SIPCode: 200,
 	}
-	if _, err := pg.InsertCDR(ctx, cdr); err != nil {
+	// The production settle path writes the CDR and its ledger row in
+	// one transaction (deductCredit=false: credit is not this test's
+	// subject).
+	if _, err := pg.InsertCDRWithSettle(ctx, cdr, money.MustFromYuan(9.95), false); err != nil {
 		t.Fatalf("insert cdr: %v", err)
-	}
-	if err := pg.AppendLedger(ctx, acc, money.MustFromYuan(-0.05), money.MustFromYuan(9.95), "call-settle", cdr.CallID); err != nil {
-		t.Fatalf("append ledger: %v", err)
 	}
 	if _, err := pg.CreateCall(ctx, CallRow{TenantID: txDemoTenant, AccountID: acc, Caller: "13800001234", Callee: "8613800138000", MaxDurationS: 600}); err != nil {
 		t.Fatalf("create call: %v", err)

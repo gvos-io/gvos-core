@@ -89,8 +89,6 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// POST /v1/admin/accounts {"name","username","parent_id","rate_group","postpaid","credit"}
-
 func (s *Server) audit(r *http.Request, action, entity, entityID string, before, after any) {
 	id := whoAmI(r)
 	s.emit(events.SubjectAdminChanged, map[string]any{
@@ -101,23 +99,14 @@ func (s *Server) audit(r *http.Request, action, entity, entityID string, before,
 	if s.asyncAudit || s.pg == nil {
 		return
 	}
-	ctx, cancel := contextWithTimeout(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	if err := s.pg.AppendAudit(ctx, whoAmI(r).TenantID, whoAmI(r).Prefix, action, entity, entityID, before, after); err != nil {
 		// Audit failure must never block the business answer, but it
 		// must be loud: append-only audit is a compliance feature.
-		logPrintf("AUDIT persist failed (%s %s %s): %v", action, entity, entityID, err)
+		log.Printf("AUDIT persist failed (%s %s %s): %v", action, entity, entityID, err)
 	}
 }
-
-func contextWithTimeout(parent context.Context) (context.Context, context.CancelFunc) {
-	return contextWithTimeoutDuration(parent, 5*time.Second)
-}
-
-// emitListOp broadcasts one screening-rule change as an operation
-// payload: peers apply it directly to their in-memory list instead of
-// reloading from PG (which would revert memory-only state). The DB
-// write-through is the durability path; this is the propagation path.
 
 func genSIPPassword(n int) string {
 	const alphabet = "abcdefghjkmnpqrstuvwxyz23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -136,16 +125,10 @@ func genSIPPassword(n int) string {
 	return string(b)
 }
 
-// computeHA1: MD5(username:realm:password) for Digest auth.
-
 func computeHA1(user, realm, pass string) string {
 	sum := md5.Sum([]byte(user + ":" + realm + ":" + pass))
 	return hex.EncodeToString(sum[:])
 }
-
-// startReportWorker runs the T+1 rollup: every hour, aggregates
-// yesterday (and today-so-far at each pass, so intra-day numbers
-// stay fresh). Manual trigger: POST /v1/admin/reports {"day":"..."}.
 
 func requireGET(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet {
@@ -154,11 +137,6 @@ func requireGET(w http.ResponseWriter, r *http.Request) bool {
 	}
 	return true
 }
-
-// ipAllowPayload builds the ip_allowlist broadcast: the rule array for
-// audit/replicas plus the pre-joined CIDR lists the Kamailio edge
-// consumes directly (its jansson path notation cannot index arrays
-// with dynamic variables).
 
 const demoTenant = "00000000-0000-0000-0000-000000000001"
 

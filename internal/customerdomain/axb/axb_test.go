@@ -37,20 +37,6 @@ func TestExpiryLazyDeactivate(t *testing.T) {
 	}
 }
 
-func TestRevoke(t *testing.T) {
-	s := NewStore()
-	bd, _ := s.Bind("13811112222", "13933334444", time.Hour)
-	if s.RevokeByID(bd.ID) != 1 {
-		t.Fatal("revoke by id")
-	}
-	if _, ok := s.Resolve(bd.XNumber); ok {
-		t.Fatal("revoked binding must not resolve")
-	}
-	if s.RevokeByID(bd.ID) != 0 {
-		t.Error("double revoke = 0")
-	}
-}
-
 func TestValidate(t *testing.T) {
 	s := NewStore()
 	if _, err := s.Bind("12", "139000", time.Hour); err == nil {

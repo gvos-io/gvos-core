@@ -6,7 +6,7 @@
 //
 // Usage:
 //
-//	go run ./cmd/gvos-loadgen -target http://host:8080 -cps 100 -duration 30s
+//	go run ./tools/gvos-loadgen -target http://host:8080 -cps 100 -duration 30s
 //	  -token <internal-token> -from 1000 -to 8613800138000
 //
 // Multiple -target values round-robin across gv-core replicas.

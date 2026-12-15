@@ -1,9 +1,11 @@
-// MockServer is a UDP SIP endpoint for loopback tests — it answers
-// INVITEs per a caller-supplied script and records every message it
-// sees, so dialer-level tests assert CANCEL/BYE/3PCC sequences at
-// packet level. Test infrastructure, exported for the originate
-// tests; never wired into product code.
-package sipuac
+// Package sipuactest holds the loopback SIP test double used by the
+// sipuac and originate test suites. It lives in its own package (not in
+// sipuac) so the MockServer is never linked into a production binary —
+// gvos-originate imports sipuac, and sipuac no longer carries any test
+// scaffolding. sipuactest deliberately does not import sipuac: that
+// would create an import cycle with sipuac's own in-package tests, so
+// the one helper MockServer needs (headerValue) is kept local here.
+package sipuactest
 
 import (
 	"net"
@@ -11,7 +13,10 @@ import (
 	"sync"
 )
 
-// MockServer answers INVITEs per a scripted sequence.
+// MockServer is a UDP SIP endpoint for loopback tests — it answers
+// INVITEs per a caller-supplied script and records every message it
+// sees, so dialer-level tests assert CANCEL/BYE/3PCC sequences at
+// packet level.
 type MockServer struct {
 	conn     *net.UDPConn
 	mu       sync.Mutex
@@ -117,4 +122,24 @@ func (m *MockServer) loop() {
 			_, _ = m.conn.WriteToUDP([]byte(strings.ReplaceAll(strings.ReplaceAll(r, "\n", "\r\n"), "branch=z9hG4bK", "branch="+branch)), addr)
 		}
 	}
+}
+
+// headerValue returns the parameter value from the first named header
+// (e.g. branch= from Via). A local copy of sipuac's unexported helper:
+// sipuactest must not import sipuac (import cycle with sipuac's
+// in-package tests), and this keeps the test double self-contained.
+func headerValue(raw, header, param string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(strings.ToLower(line), strings.ToLower(header)+":") {
+			continue
+		}
+		if i := strings.Index(line, param); i >= 0 {
+			v := line[i+len(param):]
+			if j := strings.IndexAny(v, "; \r\n"); j >= 0 {
+				v = v[:j]
+			}
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

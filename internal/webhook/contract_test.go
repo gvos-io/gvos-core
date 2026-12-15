@@ -41,9 +41,15 @@ func TestEnvelopeShapeAndSignature(t *testing.T) {
 	if back.BilledSecs != 60 || back.Cost != "0.0550" || back.AnswerTime == "" {
 		t.Errorf("projection mismatch: %+v", back)
 	}
-	// signature covers the exact envelope bytes
-	if !Verify("s", Sign("s", time.Now(), body), body, time.Minute) {
+	// signature covers the exact envelope bytes (consumer-side
+	// recomputation of the documented format; validSignature lives in
+	// webhook_test.go, same package)
+	hdr := Sign("s", time.Now(), body)
+	if !validSignature("s", hdr, body) {
 		t.Error("signature does not verify against the envelope bytes")
+	}
+	if validSignature("s", hdr, append(append([]byte(nil), body...), ' ')) {
+		t.Error("signature verifies against tampered envelope bytes")
 	}
 }
 

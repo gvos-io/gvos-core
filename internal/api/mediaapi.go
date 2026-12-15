@@ -59,6 +59,42 @@ func (s *Server) mediaAuthorized(w http.ResponseWriter, r *http.Request, callID 
 	return false
 }
 
+// wsHandshake performs the server side of the WebSocket upgrade
+// (RFC 6455): require the upgrade headers, hijack the connection and
+// write the 101 response. On success it returns the raw connection and
+// its buffered reader/writer; the caller owns conn and must Close it.
+// On any failure it writes the matching HTTP error and returns ok=false
+// (conn is nil, already closed when the hijack succeeded but the 101
+// write failed). Shared verbatim by the media plane and the tenant CDR
+// stream — the handshake used to be copied line for line in both.
+func wsHandshake(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.ReadWriter, bool) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if key == "" || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		httpError(w, 400, "websocket upgrade required")
+		return nil, nil, false
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		httpError(w, 500, "hijack unsupported")
+		return nil, nil, false
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		httpError(w, 500, err.Error())
+		return nil, nil, false
+	}
+	accept := mediastream.AcceptKey(key)
+	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+		"Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
+	if _, err := rw.WriteString(resp); err != nil {
+		conn.Close()
+		return nil, nil, false
+	}
+	_ = rw.Flush()
+	return conn, rw, true
+}
+
 // handleMediaStream upgrades and runs the media loop.
 func (s *Server) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	callID := strings.TrimPrefix(r.URL.Path, "/v1/stream/")
@@ -74,37 +110,14 @@ func (s *Server) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Handshake (RFC 6455): require the upgrade headers.
-	key := r.Header.Get("Sec-WebSocket-Key")
-	if key == "" || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		httpError(w, 400, "websocket upgrade required")
-		return
-	}
-	hj, ok := w.(http.Hijacker)
+	conn, rw, ok := wsHandshake(w, r)
 	if !ok {
-		httpError(w, 500, "hijack unsupported")
-		return
-	}
-	conn, rw, err := hj.Hijack()
-	if err != nil {
-		httpError(w, 500, err.Error())
 		return
 	}
 	defer conn.Close()
 
-	accept := wsAccept(key)
-	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
-		"Upgrade: websocket\r\nConnection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
-	if _, err := rw.WriteString(resp); err != nil {
-		return
-	}
-	_ = rw.Flush()
-
 	s.runMediaLoop(conn, rw.Reader, callID)
 }
-
-func wsAccept(key string) string { return mediastream.AcceptKey(key) }
 
 // runMediaLoop is the per-connection media pump.
 func (s *Server) runMediaLoop(conn net.Conn, reader *bufio.Reader, callID string) {

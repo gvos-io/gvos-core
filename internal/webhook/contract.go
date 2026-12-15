@@ -75,40 +75,40 @@ type CallTeardownData struct {
 	Reason string `json:"reason"` // balance-exhausted | zombie-timeout | admin
 }
 
-// BuildCDRCompleted wraps one CDR row into the contract envelope.
-// RFC3339 times, decimal-string cost (the money.Amount JSON form),
-// empty AnswerTime when the call was never answered.
-func BuildCDRCompleted(tenant string, seq int64, at time.Time, d CDRCompletedData) ([]byte, error) {
-	raw, err := json.Marshal(d)
-	if err != nil {
-		return nil, err
-	}
+// buildEnvelope is the single envelope constructor — the wire shape
+// lives here and nowhere else (v1 rules: additive fields only, never a
+// layout change). Both the delivery pipeline (deliver.go: Deliver for
+// raw subjects, deliverEnvelope for contract events) and the typed
+// Build* wrappers below go through it.
+//
+// A data projection that fails to marshal yields "data": null rather
+// than dropping the event: seq still advances, preserving the
+// consumer's gap/reconcile contract (the delivery path's semantics
+// since Phase D).
+func buildEnvelope(event, tenant string, seq int64, at time.Time, data any) ([]byte, error) {
 	env := Envelope{
 		V:          EnvelopeVersion,
-		Event:      EventCDRCompleted,
+		Event:      event,
 		OccurredAt: at.UTC().Format(time.RFC3339Nano),
 		Tenant:     tenant,
 		Seq:        seq,
-		Data:       raw,
+	}
+	if d0, err := json.Marshal(data); err == nil {
+		env.Data = d0
 	}
 	return json.Marshal(env)
 }
 
+// BuildCDRCompleted wraps one CDR row into the contract envelope.
+// RFC3339 times, decimal-string cost (the money.Amount JSON form),
+// empty AnswerTime when the call was never answered.
+func BuildCDRCompleted(tenant string, seq int64, at time.Time, d CDRCompletedData) ([]byte, error) {
+	return buildEnvelope(EventCDRCompleted, tenant, seq, at, d)
+}
+
 // BuildCallTeardown wraps one forced teardown into the contract envelope.
 func BuildCallTeardown(tenant string, seq int64, at time.Time, d CallTeardownData) ([]byte, error) {
-	raw, err := json.Marshal(d)
-	if err != nil {
-		return nil, err
-	}
-	env := Envelope{
-		V:          EnvelopeVersion,
-		Event:      EventCallTeardown,
-		OccurredAt: at.UTC().Format(time.RFC3339Nano),
-		Tenant:     tenant,
-		Seq:        seq,
-		Data:       raw,
-	}
-	return json.Marshal(env)
+	return buildEnvelope(EventCallTeardown, tenant, seq, at, d)
 }
 
 // P1 event additions (gap analysis M8, roadmap Phase D's planned

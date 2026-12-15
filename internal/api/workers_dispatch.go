@@ -213,7 +213,7 @@ func (s *Server) cdrPersistHandler(data []byte) error {
 	if err := json.Unmarshal(data, &cdr); err != nil {
 		return fmt.Errorf("bad CDR payload: %w", err)
 	}
-	ctx, cancel := contextWithTimeoutDuration(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return s.persistSettlement(ctx, &cdr)
 }
@@ -237,7 +237,7 @@ func (s *Server) auditWriterHandler(data []byte) error {
 	if p.Action == "" || p.Entity == "" {
 		return errors.New("audit payload missing action/entity")
 	}
-	ctx, cancel := contextWithTimeoutDuration(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var before, after any = p.Before, p.After
 	if len(p.Before) == 0 || string(p.Before) == "null" {

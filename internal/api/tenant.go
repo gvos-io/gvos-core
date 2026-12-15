@@ -24,7 +24,6 @@ import (
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
 	"github.com/gvos-io/gvos-core/internal/shared/acl"
 	"github.com/gvos-io/gvos-core/internal/shared/store"
-	"github.com/gvos-io/gvos-core/internal/webhook"
 )
 
 // TenantActHeader lets a trusted backend (the management console) act
@@ -389,53 +388,19 @@ func (s *Server) handleTenantPackageUsage(w http.ResponseWriter, r *http.Request
 	writeJSON(w, 200, map[string]any{"usage": out, "items": out, "count": len(out)})
 }
 
+// The tenant webhook CRUD (POST/GET/DELETE/PATCH /v1/tenant/webhooks)
+// shares one implementation with the admin face (admin_webhooks.go):
+// same validation, same store, tenant-scoped to the key identity via
+// webhookScope. These handlers are the auth shells.
+
 // POST /v1/tenant/webhooks — the tenant registers its own callback
-// endpoint (same validation and store as the admin face, tenant-scoped
-// to the key identity; events enum closed to the contract set).
+// endpoint (events enum closed to the contract set).
 func (s *Server) handleTenantWebhookCreate(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
-	var req struct {
-		URL    string   `json:"url"`
-		Events []string `json:"events"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.URL == "" || len(req.Events) == 0 {
-		httpErrorC(w, 400, "BAD_REQUEST", "url and events[] required")
-		return
-	}
-	// Same SSRF gate as the admin face: the deliverer POSTs from
-	// inside the cluster.
-	if err := webhook.ValidateSubscription(req.URL); err != nil {
-		httpErrorC(w, 400, "BAD_REQUEST", "webhook url rejected: "+err.Error())
-		return
-	}
-	for _, e := range req.Events {
-		if !webhook.ContractSubjects()[e] {
-			httpErrorC(w, 400, "BAD_REQUEST", "unknown contract event "+e)
-			return
-		}
-	}
-	secret := genWebhookSecret()
-	var wid string
-	if s.whStore != nil {
-		var err error
-		wid, err = s.whStore.CreateWebhookTenant(r.Context(), req.URL, secret, req.Events, id.TenantID)
-		if err != nil {
-			httpError(w, 500, err.Error())
-			return
-		}
-	} else {
-		wid = "wh-" + secret[6:14]
-		s.memAddWebhookSub(webhook.Subscription{ID: wid, URL: req.URL, Secret: secret, Events: req.Events, Active: true, Tenant: id.TenantID})
-	}
-	s.refreshWebhookDispatcher()
-	s.audit(r, "create", "tenant_webhook", wid, nil, map[string]any{"url": req.URL, "events": req.Events, "tenant_id": id.TenantID})
-	writeJSON(w, 201, map[string]any{
-		"id": wid, "secret": secret, "url": req.URL, "events": req.Events,
-		"note": "store this secret now; it is not retrievable later",
-	})
+	s.webhookCreate(w, r, tenantWebhookScope(id.TenantID))
 }
 
 // GET /v1/tenant/webhooks — the tenant's own subscriptions only.
@@ -446,72 +411,18 @@ func (s *Server) handleTenantWebhookList(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	out := []map[string]any{}
-	if s.whStore != nil {
-		rows, err := s.whStore.ListWebhooks(r.Context())
-		if err != nil {
-			httpError(w, 500, err.Error())
-			return
-		}
-		for _, rw := range rows {
-			// Only the caller's own subscriptions. Operator-created ones
-			// (no tenant) used to be listed to every tenant, endpoints
-			// included.
-			if rw.TenantID != id.TenantID {
-				continue
-			}
-			out = append(out, map[string]any{"id": rw.ID, "url": rw.URL, "events": rw.Events, "active": rw.Active})
-		}
-	} else {
-		for _, sub := range s.memWebhookSubs() {
-			if sub.Tenant != id.TenantID {
-				continue
-			}
-			out = append(out, map[string]any{"id": sub.ID, "url": sub.URL, "events": sub.Events, "active": sub.Active})
-		}
-	}
-	writeJSON(w, 200, map[string]any{"webhooks": out, "items": out, "count": len(out)})
+	s.webhookList(w, r, tenantWebhookScope(id.TenantID))
 }
 
 // DELETE /v1/tenant/webhooks/{id}: the tenant revokes its OWN
-// subscription — ownership rides the WHERE clause (PG) or the mem-sub
-// tenant field (memory mode); another tenant's or an operator-created
-// endpoint is a 404, not an error message leaking existence.
+// subscription — another tenant's or an operator-created endpoint is
+// a 404, not an error message leaking existence.
 func (s *Server) handleTenantWebhookDelete(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
-	wid := r.PathValue("id")
-	if s.whStore != nil {
-		if n, err := s.whStore.DeleteWebhookTenant(r.Context(), wid, id.TenantID); err != nil {
-			httpError(w, 500, err.Error())
-			return
-		} else if n == 0 {
-			httpErrorC(w, 404, "NOT_FOUND", "no such webhook")
-			return
-		}
-	} else {
-		s.cfgMu.Lock()
-		found := false
-		kept := s.whMemSubs[:0]
-		for _, sub := range s.whMemSubs {
-			if sub.ID == wid && sub.Tenant == id.TenantID {
-				found = true
-				continue
-			}
-			kept = append(kept, sub)
-		}
-		s.whMemSubs = kept
-		s.cfgMu.Unlock()
-		if !found {
-			httpErrorC(w, 404, "NOT_FOUND", "no such webhook")
-			return
-		}
-	}
-	s.refreshWebhookDispatcher()
-	s.audit(r, "delete", "tenant_webhook", wid, nil, nil)
-	writeJSON(w, 200, map[string]any{"deleted": wid})
+	s.webhookDelete(w, r, tenantWebhookScope(id.TenantID))
 }
 
 // PATCH /v1/tenant/webhooks/{id}: same field set as the admin PATCH
@@ -523,49 +434,5 @@ func (s *Server) handleTenantWebhookPatch(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	wid := r.PathValue("id")
-	var req struct {
-		URL    *string  `json:"url"`
-		Events []string `json:"events"`
-		Active *bool    `json:"active"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		httpErrorC(w, 400, "BAD_REQUEST", "body required")
-		return
-	}
-	if req.URL != nil {
-		if err := webhook.ValidateSubscription(*req.URL); err != nil {
-			httpErrorC(w, 400, "BAD_REQUEST", "webhook url rejected: "+err.Error())
-			return
-		}
-	}
-	if req.Events != nil {
-		if len(req.Events) == 0 {
-			httpErrorC(w, 400, "BAD_REQUEST", "events[] must be non-empty")
-			return
-		}
-		for _, e := range req.Events {
-			if !webhook.ContractSubjects()[e] {
-				httpErrorC(w, 400, "BAD_REQUEST", "unknown contract event "+e)
-				return
-			}
-		}
-	}
-	if s.whStore != nil {
-		n, err := s.whStore.UpdateWebhookTenant(r.Context(), wid, id.TenantID, req.URL, req.Events, req.Active)
-		if err != nil {
-			httpError(w, 500, err.Error())
-			return
-		}
-		if n == 0 {
-			httpErrorC(w, 404, "NOT_FOUND", "no such webhook")
-			return
-		}
-	} else if !s.memPatchWebhookSubTenant(wid, id.TenantID, req.URL, req.Events, req.Active) {
-		httpErrorC(w, 404, "NOT_FOUND", "no such webhook")
-		return
-	}
-	s.refreshWebhookDispatcher()
-	s.audit(r, "update", "tenant_webhook", wid, nil, req)
-	writeJSON(w, 200, map[string]any{"updated": wid})
+	s.webhookPatch(w, r, tenantWebhookScope(id.TenantID))
 }

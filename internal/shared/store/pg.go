@@ -230,8 +230,8 @@ func (p *PG) LoadGateways(ctx context.Context) ([]gateway.Gateway, error) {
 	return gws, nil
 }
 
-// insertCDRSQL is the cdr write shared by InsertCDR and
-// InsertCDRWithSettle (ON CONFLICT DO NOTHING makes it idempotent
+// insertCDRSQL is the cdr write behind InsertCDRWithSettle
+// (ON CONFLICT DO NOTHING makes it idempotent
 // under redelivery: uq_cdr_call, migration 008). direction/gateway_id
 // (migration 013) default on the column: legacy CDRs and old callers
 // that leave them empty persist 'out'/NULL exactly as before.
@@ -260,22 +260,6 @@ func cdrArgs(c *callcore.CDR) []any {
 		c.Mos, c.JitterMs, c.PacketLoss, c.AnswerTime,
 		c.Direction, c.GatewayID,
 	}
-}
-
-// InsertCDR persists one billing record into the monthly-partitioned
-// cdr table. Idempotent under redelivery (uq_cdr_call, migration 008):
-// returns inserted=false when the row already exists — the caller then
-// skips dependent writes (ledger) so at-least-once delivery produces
-// exactly-once effects.
-func (p *PG) InsertCDR(ctx context.Context, c *callcore.CDR) (bool, error) {
-	tag, err := p.pool.Exec(ctx, insertCDRSQL, cdrArgs(c)...)
-	if err != nil {
-		return false, fmt.Errorf("insert cdr: %w", err)
-	}
-	if tag.RowsAffected() > 0 {
-		cdrWritten.Inc(1)
-	}
-	return tag.RowsAffected() > 0, nil
 }
 
 // InsertCDRWithSettle persists one billing record together with its
@@ -369,7 +353,7 @@ func (p *PG) AppendLedger(ctx context.Context, accountID string, delta, balance 
 
 // HasLedgerForCall reports whether a call-settle ledger row already
 // exists for callID (CDRW redelivery must not skip a missing ledger
-// after a prior InsertCDR succeeded).
+// after a prior cdr write succeeded).
 func (p *PG) HasLedgerForCall(ctx context.Context, callID string) (bool, error) {
 	if callID == "" {
 		return false, nil
@@ -964,10 +948,16 @@ func (p *PG) DeleteWebhook(ctx context.Context, id string) (int, error) {
 	return int(tag.RowsAffected()), nil
 }
 
-// UpdateWebhook patches url/events/active (secret never changes —
-// rotating it would silently break delivery verification for the
-// customer; delete + re-create issues a deliberate new one).
-func (p *PG) UpdateWebhook(ctx context.Context, id string, url *string, events []string, active *bool) (int, error) {
+// UpdateWebhookScoped patches url/events/active (secret never changes
+// — rotating it would silently break delivery verification for the
+// customer; delete + re-create issues a deliberate new one). One
+// SET-builder serves both HTTP faces: with scoped=false (admin) the
+// row is matched by id alone; with scoped=true (tenant plane) the
+// tenant binding joins the WHERE, so another tenant's subscription or
+// an operator-created one affects zero rows (the handler answers 404).
+// webhook_subscriptions.tenant_id is TEXT, not UUID (migration 012) —
+// the ::text cast is the comparison, not a workaround.
+func (p *PG) UpdateWebhookScoped(ctx context.Context, id, tenant string, scoped bool, url *string, events []string, active *bool) (int, error) {
 	sets, args := []string{}, []any{}
 	bind := func(v any) string {
 		args = append(args, v)
@@ -983,37 +973,13 @@ func (p *PG) UpdateWebhook(ctx context.Context, id string, url *string, events [
 		sets = append(sets, "active = "+bind(*active))
 	}
 	if len(sets) == 0 {
-		return 1, nil // nothing to do: idempotent no-op
-	}
-	args = append(args, id)
-	tag, err := p.pool.Exec(ctx, `UPDATE webhook_subscriptions SET `+strings.Join(sets, ", ")+` WHERE id = `+fmt.Sprintf("$%d::uuid", len(args)), args...)
-	if err != nil {
-		return 0, err
-	}
-	return int(tag.RowsAffected()), nil
-}
-
-// UpdateWebhookTenant is UpdateWebhook restricted to rows the tenant
-// owns. Another tenant's subscription, or an operator-created one,
-// affects zero rows (the handler answers 404).
-func (p *PG) UpdateWebhookTenant(ctx context.Context, id, tenantID string, url *string, events []string, active *bool) (int, error) {
-	sets, args := []string{}, []any{}
-	bind := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-	if url != nil {
-		sets = append(sets, "url = "+bind(*url))
-	}
-	if events != nil {
-		sets = append(sets, "events = "+bind(events))
-	}
-	if active != nil {
-		sets = append(sets, "active = "+bind(*active))
-	}
-	if len(sets) == 0 {
+		if !scoped {
+			return 1, nil // nothing to do: idempotent no-op
+		}
+		// Scoped no-op still answers ownership: the tenant gets 1 only
+		// when the row exists and is theirs.
 		var one int
-		err := p.pool.QueryRow(ctx, `SELECT 1 FROM webhook_subscriptions WHERE id = $1::uuid AND tenant_id::text = $2`, id, tenantID).Scan(&one)
+		err := p.pool.QueryRow(ctx, `SELECT 1 FROM webhook_subscriptions WHERE id = $1::uuid AND tenant_id::text = $2`, id, tenant).Scan(&one)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, nil
 		}
@@ -1022,10 +988,13 @@ func (p *PG) UpdateWebhookTenant(ctx context.Context, id, tenantID string, url *
 		}
 		return 1, nil
 	}
-	args = append(args, id, tenantID)
-	n := len(args)
-	tag, err := p.pool.Exec(ctx, `UPDATE webhook_subscriptions SET `+strings.Join(sets, ", ")+
-		fmt.Sprintf(` WHERE id = $%d::uuid AND tenant_id::text = $%d`, n-1, n), args...)
+	args = append(args, id)
+	where := fmt.Sprintf(`id = $%d::uuid`, len(args))
+	if scoped {
+		args = append(args, tenant)
+		where += fmt.Sprintf(` AND tenant_id::text = $%d`, len(args))
+	}
+	tag, err := p.pool.Exec(ctx, `UPDATE webhook_subscriptions SET `+strings.Join(sets, ", ")+` WHERE `+where, args...)
 	if err != nil {
 		return 0, err
 	}

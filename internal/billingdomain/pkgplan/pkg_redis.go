@@ -35,23 +35,8 @@ func spendKey(account, cycleKey string) string {
 	return rds.Prefix + "pkg:spend:" + account + ":" + cycleKey
 }
 
-// AddUsed advances free-seconds usage and returns the new total.
-func (p *PkgR) AddUsed(ctx context.Context, account, cycleKey string, secs float64) (float64, error) {
-	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
-	defer cancel()
-	k := usedKey(account, cycleKey)
-	pipe := p.rdb.Raw().Pipeline()
-	pipe.IncrByFloat(ctx, k, secs)
-	pipe.Expire(ctx, k, cycleTTL)
-	res, err := pipe.Exec(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return res[0].(*redis.FloatCmd).Val(), nil
-}
-
 // claimUsedScript atomically claims up to `want` free seconds under a
-// cycle cap — closes GetUsed/AddUsed TOCTOU across replicas.
+// cycle cap — closes the read-then-increment TOCTOU across replicas.
 // ARGV: wantSecs, maxFreeSecs, ttlSeconds. Returns seconds actually claimed.
 var claimUsedScript = rds.NewScript(`
 local want = tonumber(ARGV[1])
@@ -127,22 +112,4 @@ func (p *PkgR) GetSpend(ctx context.Context, account, cycleKey string) (money.Am
 // fail-open logger.
 func warn(op string, err error) {
 	log.Printf("pkg redis %s failed (fail-open to local): %v", op, err)
-}
-
-// GetUsed reads the free-seconds usage (headroom evaluation).
-func (p *PkgR) GetUsed(ctx context.Context, account, cycleKey string) (float64, error) {
-	ctx, cancel := context.WithTimeout(ctx, rds.CallTimeout)
-	defer cancel()
-	v, err := p.rdb.Raw().Get(ctx, usedKey(account, cycleKey)).Result()
-	if err == redis.Nil {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		return 0, err
-	}
-	return f, nil
 }

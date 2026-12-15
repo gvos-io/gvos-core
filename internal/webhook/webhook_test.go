@@ -2,29 +2,36 @@ package webhook
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestSignVerifyRoundTrip(t *testing.T) {
+// TestSignCoversSecretTimeAndBody: the header binds the secret, the
+// timestamp and the exact body bytes (the consumer-side check is the
+// recomputation of this format).
+func TestSignCoversSecretTimeAndBody(t *testing.T) {
 	body := []byte(`{"call_id":"c-1"}`)
-	hdr := Sign("sec1", time.Now(), body)
-	if !Verify("sec1", hdr, body, 10*time.Minute) {
-		t.Fatal("round trip failed")
+	at := time.Now()
+	hdr := Sign("sec1", at, body)
+	if !strings.HasPrefix(hdr, fmt.Sprintf("t=%d,v1=", at.Unix())) {
+		t.Fatalf("header shape = %q", hdr)
 	}
-	if Verify("sec2", hdr, body, 10*time.Minute) {
-		t.Error("wrong secret must fail")
+	if Sign("sec1", at, body) != hdr {
+		t.Error("signing the same inputs must be deterministic")
 	}
-	if Verify("sec1", hdr, []byte("tampered"), 10*time.Minute) {
-		t.Error("tampered body must fail")
+	if Sign("sec2", at, body) == hdr {
+		t.Error("wrong secret must produce a different mac")
 	}
-	// Replay outside the skew window fails.
-	old := Sign("sec1", time.Now().Add(-time.Hour), body)
-	if Verify("sec1", old, body, 10*time.Minute) {
-		t.Error("stale timestamp must fail")
+	if Sign("sec1", at, []byte("tampered")) == hdr {
+		t.Error("tampered body must produce a different mac")
+	}
+	if Sign("sec1", at.Add(-time.Hour), body) == hdr {
+		t.Error("stale timestamp must produce a different mac")
 	}
 }
 
@@ -52,7 +59,7 @@ func TestDeliverRetriesThenSucceeds(t *testing.T) {
 			w.WriteHeader(500)
 			return
 		}
-		if !Verify("sec9", r.Header.Get("X-GVOS-Signature"), readBody(r), time.Minute) {
+		if !validSignature("sec9", r.Header.Get("X-GVOS-Signature"), readBody(r)) {
 			w.WriteHeader(401)
 			return
 		}
@@ -80,4 +87,15 @@ func readBody(r *http.Request) []byte {
 	b := make([]byte, 4096)
 	n, _ := r.Body.Read(b)
 	return b[:n]
+}
+
+// validSignature is the consumer-side check a receiver implements
+// from the documented format: parse t, recompute Sign, compare.
+func validSignature(secret, header string, body []byte) bool {
+	var t int64
+	var sig string
+	if _, err := fmt.Sscanf(header, "t=%d,v1=%s", &t, &sig); err != nil {
+		return false
+	}
+	return Sign(secret, time.Unix(t, 0), body) == header
 }

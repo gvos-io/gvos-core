@@ -145,16 +145,10 @@ func (s *Server) handleTopUp(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 400, "non-zero delta required")
 		return
 	}
-	reqAccountID := r.PathValue("id")
 	// P1-2 (api-audit): same username→id resolution as the sibling
 	// GET/PATCH/DELETE/ledger/tree/live routes — the money route must
 	// not be the one route that 404s on a username that GET accepts.
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[reqAccountID]
-	s.cfgMu.RUnlock()
-	if ok {
-		reqAccountID = mapped
-	}
+	reqAccountID := s.resolveAccountRef(r.PathValue("id"))
 	if _, err := account.ParseID(reqAccountID); err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+reqAccountID)
 		return
@@ -319,13 +313,7 @@ func (s *Server) handleAccountGet(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[id]
-	s.cfgMu.RUnlock()
-	if ok {
-		id = mapped // username → account id
-	}
+	id := s.resolveAccountRef(r.PathValue("id")) // username → account id
 	acc, err := s.store.Get(id)
 	if err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+id)
@@ -343,13 +331,7 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) || !requirePATCH(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[id]
-	s.cfgMu.RUnlock()
-	if ok {
-		id = mapped
-	}
+	id := s.resolveAccountRef(r.PathValue("id"))
 	acc, err := s.store.Get(id)
 	if err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+id)
@@ -499,13 +481,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[id]
-	s.cfgMu.RUnlock()
-	if ok {
-		id = mapped
-	}
+	id := s.resolveAccountRef(r.PathValue("id"))
 	acc, err := s.store.Get(id)
 	if err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+id)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/gvos-io/gvos-core/internal/billingdomain/account"
 	"github.com/gvos-io/gvos-core/internal/billingdomain/money"
@@ -16,7 +17,7 @@ import (
 	"github.com/gvos-io/gvos-core/internal/shared/rds"
 )
 
-func newAdm(t *testing.T) *AdmissionR {
+func newAdm(t *testing.T) (*AdmissionR, *rds.Client) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	c, err := rds.New("redis://" + mr.Addr())
@@ -24,72 +25,19 @@ func newAdm(t *testing.T) *AdmissionR {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	return NewAdmissionR(c)
+	return NewAdmissionR(c), c
 }
 
-func TestAdmissionLedgerLifecycle(t *testing.T) {
-	a := newAdm(t)
-	ctx := context.Background()
-	now := time.Now()
-
-	for i := 0; i < 3; i++ {
-		if err := a.Start(ctx, fmtCall(i), "end1", now); err != nil {
-			t.Fatal(err)
-		}
+// zcardLive reads a ledger ZSET's cardinality straight off Redis: the
+// production face exposes no read-only counter (the old LiveConcurrent
+// helper died with the two-step admission path).
+func zcardLive(t *testing.T, c *rds.Client, id string) int {
+	t.Helper()
+	n, err := c.Raw().ZCard(context.Background(), callsKey(id)).Result()
+	if err != nil {
+		t.Fatalf("zcard %s: %v", id, err)
 	}
-	if n, _ := a.LiveConcurrent(ctx, "end1"); n != 3 {
-		t.Fatalf("live = %d, want 3", n)
-	}
-	if err := a.End(ctx, fmtCall(1), "end1"); err != nil {
-		t.Fatal(err)
-	}
-	if n, _ := a.LiveConcurrent(ctx, "end1"); n != 2 {
-		t.Fatalf("after end live = %d, want 2", n)
-	}
-}
-
-func fmtCall(i int) string { return "call-" + string(rune('a'+i)) }
-
-func TestAdmitConcurrentChain(t *testing.T) {
-	a := newAdm(t)
-	ctx := context.Background()
-	now := time.Now()
-
-	// agent1's sub-tree cap 2: two live under end1, mirrored onto the
-	// chain keys (Manager does this via StartChain).
-	chain := []string{"end1", "agent1"}
-	for i := 0; i < 2; i++ {
-		if err := a.StartChain(ctx, fmtCall(i), chain, now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	caps := map[string]int{"agent1": 2, "end1": 10}
-	if err := a.AdmitConcurrent(ctx, chain, "end1", caps); err == nil {
-		t.Fatal("sub-tree at cap must refuse the third")
-	}
-	// Own-account cap under the tree: end1 cap 10 admits.
-	caps = map[string]int{"agent1": 5, "end1": 10}
-	if err := a.AdmitConcurrent(ctx, chain, "end1", caps); err != nil {
-		t.Fatalf("under caps should admit: %v", err)
-	}
-}
-
-func TestAdmitCPSWindow(t *testing.T) {
-	a := newAdm(t)
-	ctx := context.Background()
-	sec := time.Now().Unix()
-	for i := 1; i <= 3; i++ {
-		if err := a.AdmitCPS(ctx, "end1", sec, 3); err != nil {
-			t.Fatalf("within cap: %v", err)
-		}
-	}
-	if err := a.AdmitCPS(ctx, "end1", sec, 3); err == nil {
-		t.Fatal("4th start in the same second must be refused")
-	}
-	// Next second: fresh window.
-	if err := a.AdmitCPS(ctx, "end1", sec+1, 3); err != nil {
-		t.Fatalf("fresh window: %v", err)
-	}
+	return int(n)
 }
 
 func TestZombiesAndSelfClean(t *testing.T) {
@@ -99,11 +47,18 @@ func TestZombiesAndSelfClean(t *testing.T) {
 	a := NewAdmissionR(c)
 	ctx := context.Background()
 
+	// Seed the ledger the way a crashed replica would leave it: raw
+	// ZADDs with an over-age heartbeat plus the key TTL. The admit
+	// script cannot seed this state — it sweeps over-age members
+	// before registering new ones.
 	old := time.Now().Add(-ZombieTTL - time.Minute)
-	if err := a.Start(ctx, "z-1", "end1", old); err != nil {
+	if err := c.Raw().ZAdd(ctx, callsKey("end1"),
+		redis.Z{Score: float64(old.Unix()), Member: "z-1"},
+		redis.Z{Score: float64(time.Now().Unix()), Member: "fresh-1"},
+	).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Start(ctx, "fresh-1", "end1", time.Now()); err != nil {
+	if err := c.Raw().Expire(ctx, callsKey("end1"), ZombieTTL).Err(); err != nil {
 		t.Fatal(err)
 	}
 	z, err := a.Zombies(ctx, "end1")
@@ -118,7 +73,7 @@ func TestZombiesAndSelfClean(t *testing.T) {
 	}
 	// Ledger TTL self-clean: fast-forward, the whole set evaporates.
 	mr.FastForward(ZombieTTL + time.Minute)
-	if n, _ := a.LiveConcurrent(ctx, "end1"); n != 0 {
+	if n := zcardLive(t, c, "end1"); n != 0 {
 		t.Fatalf("TTL should have evicted the ledger, live = %d", n)
 	}
 }
@@ -137,7 +92,6 @@ func TestManagerUsesAdmissionLedger(t *testing.T) {
 	m.SetAdmissionLedger(NewAdmissionR(rc))
 
 	e := testEntry()
-	ctx := context.Background()
 	// Two calls admitted (chain cap 2 via the ledger).
 	if err := m.Start("c1", "end1", "86", e, 60, false); err != nil {
 		t.Fatal(err)
@@ -156,15 +110,14 @@ func TestManagerUsesAdmissionLedger(t *testing.T) {
 	if err := m.Start("c3", "end1", "86", e, 60, false); err != nil {
 		t.Fatalf("after end, headroom should exist: %v", err)
 	}
-	_ = ctx
 }
 
 func testEntry() *rate.Entry {
 	return &rate.Entry{Prefix: "86", Price: money.MustFromYuan(0.06), InitDur: 60, StepDur: 6}
 }
 
-func TestAdmitCallSemantics(t *testing.T) {
-	a := newAdm(t)
+func TestAdmitCallChainSemantics(t *testing.T) {
+	a, c := newAdm(t)
 	ctx := context.Background()
 	now := time.Now()
 
@@ -172,68 +125,69 @@ func TestAdmitCallSemantics(t *testing.T) {
 	chain := []string{"end1", "agent1"}
 
 	// 1) Admitted: registers on every chain key.
-	if err := a.AdmitCall(ctx, chain, map[string]int{"agent1": 2, "end1": 5}, "c1", now, 0); err != nil {
+	if err := a.AdmitCallChain(ctx, chain, map[string]int{"agent1": 2, "end1": 5}, nil, "c1", now); err != nil {
 		t.Fatalf("first admit: %v", err)
 	}
 	for _, id := range chain {
-		if n, _ := a.LiveConcurrent(ctx, id); n != 1 {
+		if n := zcardLive(t, c, id); n != 1 {
 			t.Fatalf("%s live = %d, want 1", id, n)
 		}
 	}
 	// ZADD re-registration of the same call-id must not double-count.
-	if err := a.AdmitCall(ctx, chain, nil, "c1", now, 0); err != nil {
+	if err := a.AdmitCallChain(ctx, chain, nil, nil, "c1", now); err != nil {
 		t.Fatalf("re-admit same id: %v", err)
 	}
-	if n, _ := a.LiveConcurrent(ctx, "end1"); n != 1 {
+	if n := zcardLive(t, c, "end1"); n != 1 {
 		t.Fatalf("after re-admit live = %d, want 1", n)
 	}
 
 	// 2) Own cap refuses and registers nothing.
-	if err := a.AdmitCall(ctx, chain, map[string]int{"end1": 1}, "c2", now, 0); err == nil {
+	if err := a.AdmitCallChain(ctx, chain, map[string]int{"end1": 1}, nil, "c2", now); err == nil {
 		t.Fatal("own cap must refuse")
 	}
-	if n, _ := a.LiveConcurrent(ctx, "end1"); n != 1 {
+	if n := zcardLive(t, c, "end1"); n != 1 {
 		t.Fatalf("refused call must not register: live = %d, want 1", n)
 	}
 
 	// 3) Ancestor sub-tree cap refuses; the OWN key counts the reject
 	// candidate (live+1 check), the whole registration never happens.
-	if err := a.AdmitCall(ctx, chain, map[string]int{"agent1": 1, "end1": 5}, "c3", now, 0); err == nil {
+	if err := a.AdmitCallChain(ctx, chain, map[string]int{"agent1": 1, "end1": 5}, nil, "c3", now); err == nil {
 		t.Fatal("sub-tree cap must refuse")
 	}
 	for _, id := range chain {
-		if n, _ := a.LiveConcurrent(ctx, id); n != 1 {
+		if n := zcardLive(t, c, id); n != 1 {
 			t.Fatalf("refused call must not register (%s live = %d)", id, n)
 		}
 	}
 
-	// 4) CPS: the reject still burns a slot in the second's window.
-	if err := a.AdmitCall(ctx, chain, nil, "c4", now, 1); err != nil {
+	// 4) CPS: a single-account cap bounds the second's window.
+	own := map[string]int{"end1": 1}
+	if err := a.AdmitCallChain(ctx, chain, nil, own, "c4", now); err != nil {
 		t.Fatalf("cps first admit: %v", err)
 	}
-	if err := a.AdmitCall(ctx, chain, nil, "c5", now, 1); err == nil {
+	if err := a.AdmitCallChain(ctx, chain, nil, own, "c5", now); err == nil {
 		t.Fatal("cps over cap must refuse")
 	}
-	// c5's failed attempt consumed the slot: the next second admits.
-	if err := a.AdmitCall(ctx, chain, nil, "c6", now.Add(time.Second), 1); err != nil {
+	// Next second: fresh window admits.
+	if err := a.AdmitCallChain(ctx, chain, nil, own, "c6", now.Add(time.Second)); err != nil {
 		t.Fatalf("fresh window: %v", err)
 	}
 
 	// 5) Concurrent-reject must NOT burn the CPS slot (check order).
 	now2 := now.Add(2 * time.Second)
-	if err := a.AdmitCall(ctx, chain, map[string]int{"end1": 1}, "c7", now2, 1); err == nil {
+	if err := a.AdmitCallChain(ctx, chain, map[string]int{"end1": 1}, own, "c7", now2); err == nil {
 		t.Fatal("cap reject")
 	}
 	// Same second, still under CPS cap — proves the reject did not INCR.
-	if err := a.AdmitCall(ctx, chain, nil, "c8", now2, 1); err != nil {
+	if err := a.AdmitCallChain(ctx, chain, nil, own, "c8", now2); err != nil {
 		t.Fatalf("cap reject must not consume the CPS slot: %v", err)
 	}
 }
 
-func TestAdmitCallAtomicOversell(t *testing.T) {
+func TestAdmitCallChainAtomicOversell(t *testing.T) {
 	// The TOCTOU regression: N goroutines race the cap edge; the atomic
 	// script must admit exactly cap and register no more.
-	a := newAdm(t)
+	a, c := newAdm(t)
 	ctx := context.Background()
 	now := time.Now()
 	chain := []string{"end1", "agent1"}
@@ -246,7 +200,7 @@ func TestAdmitCallAtomicOversell(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if err := a.AdmitCall(ctx, chain, map[string]int{"end1": cap, "agent1": cap}, fmt.Sprintf("race-%d", i), now, 0); err == nil {
+			if err := a.AdmitCallChain(ctx, chain, map[string]int{"end1": cap, "agent1": cap}, nil, fmt.Sprintf("race-%d", i), now); err == nil {
 				admitted.Add(1)
 			}
 		}(i)
@@ -255,10 +209,10 @@ func TestAdmitCallAtomicOversell(t *testing.T) {
 	if got := admitted.Load(); got != cap {
 		t.Fatalf("admitted %d, want exactly %d", got, cap)
 	}
-	if n, _ := a.LiveConcurrent(ctx, "end1"); int(n) != cap {
+	if n := zcardLive(t, c, "end1"); n != cap {
 		t.Fatalf("ledger live = %d, want %d", n, cap)
 	}
-	if n, _ := a.LiveConcurrent(ctx, "agent1"); int(n) != cap {
+	if n := zcardLive(t, c, "agent1"); n != cap {
 		t.Fatalf("ancestor ledger live = %d, want %d", n, cap)
 	}
 }

@@ -2,8 +2,6 @@ package api
 
 import (
 	"net/http"
-	"os"
-	"sync"
 
 	"github.com/gvos-io/gvos-core/internal/shared/metrics"
 )
@@ -30,32 +28,12 @@ var (
 	mBuildInfo      = metrics.Default.Gauge("gvos_build_info", "process identity (value 1; labels are the point)")
 )
 
-var (
-	// buildVersion/buildMode are set once at process start so the
-	// build_info gauge can carry them without label machinery.
-	buildVersion = os.Getenv("GVOS_VERSION")
-	buildMode    = os.Getenv("GVOS_MODE_LABEL")
-	metricsOnce  sync.Once
-)
-
-func initBuildInfo() {
-	metricsOnce.Do(func() {
-		if buildVersion == "" {
-			buildVersion = "dev"
-		}
-		if buildMode == "" {
-			buildMode = "standalone"
-		}
-		mBuildInfo.Set(1)
-	})
-}
-
 // handleMetrics serves the Prometheus text exposition. Registered on
 // the same mux as the API: the scrape budget is one GET per interval
 // and the body is counters only, so no auth dance for the scraper.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	mCallsLive.Set(float64(s.calls.Live()))
-	initBuildInfo()
+	mBuildInfo.Set(1)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Write([]byte(metrics.Default.Render()))
 }

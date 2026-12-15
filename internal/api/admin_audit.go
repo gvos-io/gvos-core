@@ -53,13 +53,7 @@ func (s *Server) handleAccountLedger(w http.ResponseWriter, r *http.Request) {
 		httpErrorC(w, 503, "UNAVAILABLE", "balance ledger history requires PG mode (memory mode keeps no journal)")
 		return
 	}
-	id := r.PathValue("id")
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[id]
-	s.cfgMu.RUnlock()
-	if ok {
-		id = mapped // username → account id
-	}
+	id := s.resolveAccountRef(r.PathValue("id")) // username → account id
 	if _, err := s.store.Get(id); err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+id)
 		return

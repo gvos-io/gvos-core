@@ -26,12 +26,7 @@ import (
 // subtree, excluding the tenant root itself (a tenant's own balance is
 // funded from above; it reallocates downward only).
 func (s *Server) tenantScopedAccount(w http.ResponseWriter, tenantID, id string) (*account.Account, bool) {
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[id]
-	s.cfgMu.RUnlock()
-	if ok {
-		id = mapped
-	}
+	id = s.resolveAccountRef(id)
 	acc, err := s.store.Get(id)
 	if err != nil || id == tenantID {
 		httpErrorC(w, 404, "NOT_FOUND", "no such account in your scope")

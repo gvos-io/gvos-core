@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -109,15 +110,25 @@ func (s *Server) callIdentity(w http.ResponseWriter, r *http.Request) (identity,
 	return identity{TenantID: k.TenantID, Role: k.Role, Prefix: k.Prefix}, true
 }
 
+// resolveAccountRef maps a SIP-username reference to its account id
+// (operator convenience accepted across the {id} and account_id
+// routes). A reference that is not a known username — including one
+// that is already an account id — is returned unchanged; the caller
+// still does the store.Get and owns the 404 semantics.
+func (s *Server) resolveAccountRef(ref string) string {
+	s.cfgMu.RLock()
+	mapped, ok := s.userIndex[ref]
+	s.cfgMu.RUnlock()
+	if ok {
+		return mapped
+	}
+	return ref
+}
+
 // scopedAccountFor resolves account_id (id or username) for the
 // caller: admin/operator → any account; tenant/agent → subtree only.
 func (s *Server) scopedAccountFor(w http.ResponseWriter, id identity, accountRef string) (*account.Account, bool) {
-	s.cfgMu.RLock()
-	mapped, ok := s.userIndex[accountRef]
-	s.cfgMu.RUnlock()
-	if ok {
-		accountRef = mapped
-	}
+	accountRef = s.resolveAccountRef(accountRef)
 	acc, err := s.store.Get(accountRef)
 	if err != nil {
 		httpErrorC(w, 404, "NOT_FOUND", "no account "+accountRef)
@@ -356,13 +367,17 @@ func (s *Server) handleCallList(w http.ResponseWriter, r *http.Request) {
 		if state != "" && row.State != state {
 			continue
 		}
-		if len(accounts) > 0 && !containsStr(accounts, row.AccountID) {
+		if len(accounts) > 0 && !slices.Contains(accounts, row.AccountID) {
 			continue
 		}
 		all = append(all, *row)
 	}
 	s.origMu.RUnlock()
-	sortRowsByCreated(all)
+	// Newest-first; stable, so rows with equal CreatedAt keep their
+	// pre-sort order (the semantics of the insertion sort this replaces).
+	slices.SortStableFunc(all, func(a, b store.CallRow) int {
+		return b.CreatedAt.Compare(a.CreatedAt)
+	})
 	limit, offset := listPage(r, len(all))
 	page := all[offset : offset+limit]
 	writeJSON(w, 200, map[string]any{"calls": page, "items": page, "count": len(page), "total": len(all)})
@@ -513,23 +528,4 @@ func StartOriginateTracker(s *Server) {
 		}
 		s.trackOrigination(op.CallID)
 	})
-}
-
-// containsStr is a tiny helper (setKeys + slices would be heavier).
-func containsStr(list []string, v string) bool {
-	for _, s := range list {
-		if s == v {
-			return true
-		}
-	}
-	return false
-}
-
-// sortRowsByCreated orders memory-mode rows newest-first.
-func sortRowsByCreated(rows []store.CallRow) {
-	for i := 1; i < len(rows); i++ {
-		for j := i; j > 0 && rows[j].CreatedAt.After(rows[j-1].CreatedAt); j-- {
-			rows[j], rows[j-1] = rows[j-1], rows[j]
-		}
-	}
 }

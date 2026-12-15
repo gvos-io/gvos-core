@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"github.com/gvos-io/gvos-core/internal/sipuac"
+	"github.com/gvos-io/gvos-core/internal/sipuac/sipuactest"
 )
 
-func newMock(t *testing.T, script func(raw string) []string) *sipuac.MockServer {
+func newMock(t *testing.T, script func(raw string) []string) *sipuactest.MockServer {
 	t.Helper()
-	m, err := sipuac.NewMockServer(script)
+	m, err := sipuactest.NewMockServer(script)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +24,7 @@ func newMock(t *testing.T, script func(raw string) []string) *sipuac.MockServer 
 	return m
 }
 
-func newClient(t *testing.T, m *sipuac.MockServer) *sipuac.Client {
+func newClient(t *testing.T, m *sipuactest.MockServer) *sipuac.Client {
 	t.Helper()
 	c, err := sipuac.NewClient(sipuac.Options{
 		RemoteAddr: m.Addr(), LocalPort: 0, Realm: "gvos.local",

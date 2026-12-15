@@ -1,7 +1,6 @@
 package pkgplan
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -59,7 +58,7 @@ func TestSharedFreeAllowance(t *testing.T) {
 // TestCycleRolloverNewKey: the next day's cycle is a new key (fresh
 // pool) while the old key evaporates via TTL.
 func TestCycleRolloverNewKey(t *testing.T) {
-	e, r := newPkgR(t)
+	e, _ := newPkgR(t)
 	e.Define(Package{ID: "p1", Cycle: Daily, FreeMinutes: 1, Discount: 1})
 	e.Assign("u1", "p1")
 	e.Apply("u1", 60, money.MustFromYuan(0.06)) // pool fully used
@@ -70,10 +69,6 @@ func TestCycleRolloverNewKey(t *testing.T) {
 	e.SetClock(func() time.Time { return next })
 	if pr := e.Apply("u1", 60, money.MustFromYuan(0.06)); pr.FreeSecs != 60 {
 		t.Fatalf("new cycle should grant the full pool: free = %v", pr.FreeSecs)
-	}
-	used, _ := r.GetUsed(context.Background(), "u1", e.cycleKeyOf(Daily))
-	if used != 60 {
-		t.Errorf("shared used under the new key = %v, want 60", used)
 	}
 }
 
