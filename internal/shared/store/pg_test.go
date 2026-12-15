@@ -1,13 +1,13 @@
 package store
 
 // Integration tests against a live PostgreSQL. Skipped unless
-// GVOs_TEST_DSN is set, so `go test ./...` stays hermetic:
+// GVOS_TEST_DSN is set, so `go test ./...` stays hermetic:
 //
 //   docker compose -f deploy/docker-compose.yml up -d postgres
 //   docker exec -i deploy-postgres-1 psql -U gvos \
 //     < migrations/002_seed.sql
-//   GVOs_TEST_DSN="postgres://gvos:gvos_dev@127.0.0.1:5432/gvos?sslmode=disable" \
-//     go test ./internal/store/ -v
+//   GVOS_TEST_DSN="postgres://gvos:gvos_dev@127.0.0.1:5432/gvos?sslmode=disable" \
+//     go test ./internal/shared/store/ -v
 
 import (
 	"context"
@@ -23,16 +23,13 @@ import (
 )
 
 func testDSN() string {
-	return os.Getenv("GVOs_TEST_DSN") // accept either case for convenience
+	return os.Getenv("GVOS_TEST_DSN")
 }
 
 func TestLoadAccounts(t *testing.T) {
 	dsn := testDSN()
 	if dsn == "" {
-		dsn = os.Getenv("GVOS_TEST_DSN")
-	}
-	if dsn == "" {
-		t.Skip("GVOs_TEST_DSN not set; skipping live-DB test")
+		t.Skip("GVOS_TEST_DSN not set; skipping live-DB test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

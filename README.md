@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/gvos-io/gvos-core/actions/workflows/ci.yml/badge.svg)](https://github.com/gvos-io/gvos-core/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.21%2B-00ADD8.svg)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](go.mod)
 
 </div>
 
@@ -19,7 +19,7 @@
 - **控制面自研（Go）**：计费、路由决策、租户/代理链、风控全部代码透明，测试先行
 - **事件驱动**：CDR 落库、审计、强制拆线执行、Webhook 分发全是 NATS durable 消费者——**计费应答永不等待数据库**，写失败进重投队列而非丢失
 - **多副本即时同步**：费率/黑名单/账户/余额/录音开关/风控规则/套餐变更经总线广播，副本零重启生效，重启后从 `settings` 表恢复
-- **对账优先**：金额定点化（ADR-0003，1 单位 = 0.0001 元，4 位小数第 5 位进一），CDR 与账本逐分对账是持续验证的不变量
+- **对账优先**：金额定点化（ADR-0003，1 单位 = 0.0001 元，4 位小数定点、超精度输入直接拒绝），CDR 与账本逐分对账是持续验证的不变量
 
 ## 核心能力
 
@@ -80,7 +80,7 @@ curl -s -X POST -d '{"call_id":"c1","from_user":"1000","to_user":"8613800138000"
 curl -s -X POST -d '{"call_id":"c1","duration":66}' :8080/v1/call/end
 # -> {"CallID":"c1","BilledSecs":66,"Cost":0.055,"RatePrefix":"8613"}
 
-# 全量测试（PG/NATS 集成测试按环境变量门控，见 internal/store/pg_test.go 头注释）
+# 全量测试（PG/NATS 集成测试按环境变量门控，见 internal/shared/store/pg_test.go 头注释）
 go test ./...
 ```
 

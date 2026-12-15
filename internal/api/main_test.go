@@ -16,10 +16,17 @@ import (
 	"github.com/gvos-io/gvos-core/internal/shared/rds"
 )
 
+// adminToken is the bootstrap admin credential the package tests
+// present; TestMain enables it via GVOS_BOOTSTRAP_ADMIN_TOKEN. Test
+// binary only — the production tree carries no default token.
+const adminToken = "dev-admin-token"
+
 // TestMain pins the internal token for the signaling face (Phase A
-// fail-closed guard) so call-plane tests authenticate like Kamailio.
+// fail-closed guard) so call-plane tests authenticate like Kamailio,
+// and enables the bootstrap admin token the admin-plane tests use.
 func TestMain(m *testing.M) {
 	os.Setenv("GVOS_INTERNAL_TOKEN", "test-internal-token")
+	os.Setenv("GVOS_BOOTSTRAP_ADMIN_TOKEN", adminToken)
 	os.Exit(m.Run())
 }
 

@@ -48,8 +48,9 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   gvos-asr file   -in speech.wav [-model paraformer-realtime-v2]
-  gvos-asr bridge -api http://127.0.0.1:8080 -call <call-id> [-token dev-admin-token]
-  gvos-asr feed   -in speech.wav -api http://127.0.0.1:8080 -call <call-id> [-token dev-admin-token]
+  gvos-asr bridge -api http://127.0.0.1:8080 -call <call-id> [-token <admin-key>]
+  gvos-asr feed   -in speech.wav -api http://127.0.0.1:8080 -call <call-id> [-token <admin-key>]
+(-token defaults to $GVOS_ADMIN_TOKEN)
 `)
 }
 
@@ -192,7 +193,7 @@ func cmdFeed(args []string) error {
 	in := fs.String("in", "", "audio file (pcm/wav 16k)")
 	api := fs.String("api", "http://127.0.0.1:8080", "gv-core base URL")
 	call := fs.String("call", "", "call id")
-	token := fs.String("token", "dev-admin-token", "admin token")
+	token := fs.String("token", os.Getenv("GVOS_ADMIN_TOKEN"), "admin API key (default $GVOS_ADMIN_TOKEN)")
 	pace := fs.Bool("pace", true, "pace at realtime speed")
 	fs.Parse(args)
 	if *in == "" || *call == "" {

@@ -33,6 +33,9 @@ spec:
           limits: {memory: 512Mi}
       volumes:
       - name: migrations
+        # Created by deploy/k8s/create-pg-migrations.sh (a manifest
+        # cannot glob migrations/ from disk). Run it before applying
+        # this file, and again after every migration addition.
         configMap: {name: pg-migrations}
   volumeClaimTemplates:
   - metadata: {name: pgdata}

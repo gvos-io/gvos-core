@@ -43,7 +43,7 @@
 
 技术选型(不变):Kamailio(25 年历史、原生 nats 模块——OpenSIPS 没有,这是选型决定性因素之一)、RTPengine(内核态转发+录音 fork)、Go 控制面(内存安全+goroutine 模型)、PG(NATS 桥接淘汰 Kafka:运维成本高,仅客户强制集成时加桥接层)。
 
-**仓库形态**:Go 1.21+,零框架(标准库 ServeMux),vendor 含 pgx/go-redis/nats 等;docker-compose(单机)/compose-ha(双机)/Helm(K8s)三形态。
+**仓库形态**:Go 1.26+,零框架(标准库 ServeMux),直接依赖仅 pgx/go-redis/nats/minio-go 等 5 个;docker-compose(单机)/compose-ha(双机)/Helm(K8s)三形态。
 
 ## 3. 状态权威矩阵(v0.2 新增——本系统的核心架构透镜)
 

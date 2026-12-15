@@ -7,7 +7,8 @@
 # Usage: bash test/security/baseline.sh [base_url] [token]
 # Phase B: the token must be a real API key (bootstrap-derived from
 # GVOS_ADMIN_TOKEN at startup, or created via POST /v1/admin/keys).
-# The legacy constant dev-admin-token only works while no key exists.
+# The bootstrap fallback (GVOS_BOOTSTRAP_ADMIN_TOKEN, server-side env)
+# only works while no key has ever existed — normally it is unset.
 set -uo pipefail
 
 BASE="${1:-http://127.0.0.1:8080}"

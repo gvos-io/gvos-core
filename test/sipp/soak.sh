@@ -21,7 +21,7 @@ WAVE_CALLS=100         # per worker per wave
 SCENDIR="$(cd "$(dirname "$0")" && pwd -W 2>/dev/null || pwd)"
 LOG="$SCENDIR/soak-$(date +%Y%m%d-%H%M%S).log"
 API="http://127.0.0.1:8080"
-TOKEN="${GVOS_TOKEN:-dev-admin-token}"
+TOKEN="${GVOS_TOKEN:-${GVOS_ADMIN_TOKEN:-dev-admin-token}}"
 
 DEADLINE=$(( $(date +%s) + DUR_MIN * 60 ))
 WAVE=0; TOTAL_S=0; TOTAL_F=0

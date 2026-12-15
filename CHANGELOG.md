@@ -4,6 +4,22 @@ All notable changes to gvos-core follow this file. Format: Keep a Changelog; ver
 
 ## [Unreleased]
 
+### Security — bootstrap admin token is env-gated; media egress verifies TLS (2026-12-15)
+- The Phase A constant `dev-admin-token` is gone from the source tree. The no-key fallback now requires an explicit server-side `GVOS_BOOTSTRAP_ADMIN_TOKEN` (unset = disabled); package tests enable it via TestMain.
+- `deploy/.env.example` now ships a format-valid demo `GVOS_ADMIN_TOKEN` (`gvos_admin_<32 hex>`, the BootstrapKey contract) and compose passes it through. Before, compose never forwarded the var: a fresh stack minted a random key that only surfaced in `docker logs`, while the docs pointed at a legacy constant that could never authenticate (BootstrapKey always registers a key, so the Count()==0 fallback was dead).
+- `mediastream.DialWS` no longer sets `InsecureSkipVerify` unconditionally on wss:// egress (AI voice media was MITM-able). Chain verification is on by default; `GVOS_MEDIA_TLS_INSECURE=1` opts out for self-signed lab endpoints.
+
+### Fixed — build/CI/deploy reproducibility (2026-12-15)
+- CI gofmt still checked the removed `pkg/` dir → `gofmt` exit 2 failed every run since the cleanup commit.
+- `gv-core.Dockerfile` copied the removed `pkg/` and an uncommitted `vendor/` — a fresh clone could not build the image. It now downloads modules (`ARG GOPROXY`, default goproxy.cn).
+- `deploy/k8s/01-pg.yaml` mounted ConfigMap `pg-migrations` that nothing in the repo defined (PG pod stuck ContainerCreating). New `deploy/k8s/create-pg-migrations.sh` creates/refreshes it from `migrations/`.
+- Live-DB test gate unified on `GVOS_TEST_DSN`; the `GVOs_TEST_DSN` misspelling (case-tolerant helper + CI double-set) is removed.
+- CI adds coverage profile + summary and `govulncheck`.
+
+### Docs — contract drift corrections (2026-12-15)
+- Money precision wording aligned with the implementation (1e-4 fixed point, >4-decimal input rejected): README said "4 位小数第 5 位进一", CONTRIBUTING said "7 位小数第 8 位进一", `money.FromYuan`'s own comment said 7 decimals.
+- Go version badges/text 1.21 → 1.26 (README, CONTRIBUTING, docs/02-architecture.md); stale `internal/store/pg_test.go` path → `internal/shared/store/pg_test.go`; CONTRIBUTING typo 永进总线 → 永不进总线.
+
 ### Changed — recording format is WAV only
 - Early-stage recording drops MP3. `rtpengine-recording` uses `--output-format=wav` (compose profile and `recording.Dockerfile`). recpipe ingests `.wav` only, object keys and the play response are `audio/wav`.
 

@@ -3,7 +3,7 @@
 # error-shape and auth paths — plus the error-envelope contract.
 # Usage: bash test/api/full_matrix.sh <base> <admin-key> <internal-token>
 BASE="${1:-http://127.0.0.1:28080}"
-KEY="${2:-dev-admin-token}"
+KEY="${2:-${GVOS_ADMIN_TOKEN:-dev-admin-token}}"
 INT="${3:-dev-internal-token}"
 PASS=0; FAIL=0; FAILED_LIST=""
 

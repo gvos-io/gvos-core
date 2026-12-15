@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -38,9 +39,9 @@ func whoAmI(r *http.Request) identity {
 
 // requireAdmin enforces the admin-plane credential: an API key
 // (Bearer gvos_...) resolved through the acl registry, falling back
-// to the Phase A constant token only in the no-key demo mode (a
-// warning logs once). Fail-closed: no registry and no fallback
-// configured means 401, never open.
+// to the env-gated bootstrap token (GVOS_BOOTSTRAP_ADMIN_TOKEN) only
+// in the no-key demo mode (a warning logs once). Fail-closed: no
+// registry and no fallback configured means 401, never open.
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	h := r.Header.Get("Authorization")
 	const bearer = "Bearer "
@@ -75,8 +76,8 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if s.acl == nil || s.acl.Count() == 0 {
-		if presented == adminToken {
-			log.Printf("WARN admin auth via legacy constant token (no API keys registered; Phase B deprecation)")
+		if bt := bootstrapAdminToken(); bt != "" && presented == bt {
+			log.Printf("WARN admin auth via bootstrap token (GVOS_BOOTSTRAP_ADMIN_TOKEN; no API keys registered)")
 			mDevCreds.Inc(1)
 			ctx := context.WithValue(r.Context(), identityKey, identity{
 				TenantID: demoTenant, Role: acl.RoleAdmin, Prefix: "legacy",
@@ -140,6 +141,12 @@ func requireGET(w http.ResponseWriter, r *http.Request) bool {
 
 const demoTenant = "00000000-0000-0000-0000-000000000001"
 
-// adminToken is the Phase A interim admin credential (env override in
-// Phase B replaces this constant with API keys).
-const adminToken = "dev-admin-token"
+// bootstrapAdminToken is the Phase A interim admin credential. It is
+// honored only when the operator explicitly opts in via
+// GVOS_BOOTSTRAP_ADMIN_TOKEN (unset/empty = legacy fallback disabled),
+// so the backdoor value no longer ships in the source tree. Phase B
+// replaces it entirely with API keys (GVOS_ADMIN_TOKEN mints the
+// first key at startup — see admin_keys.go).
+func bootstrapAdminToken() string {
+	return os.Getenv("GVOS_BOOTSTRAP_ADMIN_TOKEN")
+}

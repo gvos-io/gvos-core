@@ -31,7 +31,6 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     env:
-      GVOs_TEST_DSN: postgres://gvos:ci@127.0.0.1:5432/gvos?sslmode=disable
       GVOS_TEST_DSN: postgres://gvos:ci@127.0.0.1:5432/gvos?sslmode=disable
     steps:
       - uses: actions/checkout@v4
@@ -45,15 +44,19 @@ jobs:
           done
       - name: Format check
         run: |
-          unformatted=$(gofmt -l cmd internal pkg sdk tools)
+          unformatted=$(gofmt -l cmd internal sdk tools)
           if [ -n "$unformatted" ]; then
             echo "these files are not gofmt-formatted:"; echo "$unformatted"; exit 1
           fi
       - name: Vet
         run: go vet ./...
-      - name: Test (hermetic + PG-gated integration)
-        run: go test ./... -count=1
+      - name: Test (hermetic + PG-gated integration, with coverage)
+        run: go test ./... -count=1 -coverprofile=cover.out -covermode=atomic
+      - name: Coverage summary
+        run: go tool cover -func=cover.out | tail -n 1
       - name: Build
         run: go build ./...
       - name: Race (billing-critical packages)
         run: go test -race -count=1 ./internal/callcore/ ./internal/billingdomain/... ./internal/shared/...
+      - name: Vulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

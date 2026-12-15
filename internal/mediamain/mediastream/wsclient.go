@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -53,7 +54,14 @@ func DialWS(rawurl string, headers map[string]string, timeout time.Duration) (*W
 	var conn net.Conn
 	var err error
 	if useTLS {
-		conn, err = tls.DialWithDialer(&d, "tcp", hostPart, &tls.Config{InsecureSkipVerify: true})
+		// Verify the server chain by default — media egress is a
+		// MITM target. GVOS_MEDIA_TLS_INSECURE=1 opts out for lab
+		// endpoints with self-signed certs only.
+		tlsCfg := &tls.Config{}
+		if v := os.Getenv("GVOS_MEDIA_TLS_INSECURE"); v == "1" || strings.EqualFold(v, "true") {
+			tlsCfg.InsecureSkipVerify = true
+		}
+		conn, err = tls.DialWithDialer(&d, "tcp", hostPart, tlsCfg)
 	} else {
 		conn, err = d.Dial("tcp", hostPart)
 	}

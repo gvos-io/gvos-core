@@ -127,6 +127,12 @@ services:
       GVOS_JS_REPLICAS: "3"
       GVOS_REDIS_URL: "redis://redis:6379"
       GVOS_INTERNAL_TOKEN: "${GVOS_INTERNAL_TOKEN}"
+      # Bootstrap admin API key (first-boot key mint; see admin_keys.go).
+      GVOS_ADMIN_TOKEN: "${GVOS_ADMIN_TOKEN:-}"
+      # Legacy no-key fallback token; leave empty everywhere in production.
+      GVOS_BOOTSTRAP_ADMIN_TOKEN: "${GVOS_BOOTSTRAP_ADMIN_TOKEN:-}"
+      # Media egress wss:// TLS verification off-switch (labs only).
+      GVOS_MEDIA_TLS_INSECURE: "${GVOS_MEDIA_TLS_INSECURE:-}"
       GVOS_LISTEN: ":8080"
       # API rate limiter (admin/tenant planes): 0 disables — bench runs
       # override; production tunes (defaults 100 burst / 20 rps).

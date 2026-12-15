@@ -24,9 +24,9 @@ const Scale = 10_000
 // Amount is a fixed-point money value (1 unit = 0.0001 yuan).
 type Amount int64
 
-// FromYuan converts a yuan float to Amount. Input beyond 7 decimals
-// is an error (the legacy roundUp7 precision contract); use
-// FromDecimal for exact strings.
+// FromYuan converts a yuan float to Amount. Input beyond 4 decimals
+// is an error (the fixed-point scale is the precision contract,
+// ADR-0003); use FromDecimal for exact strings.
 func FromYuan(y float64) (Amount, error) {
 	if y < -9e14 || y > 9e14 {
 		return 0, fmt.Errorf("money: %v out of range", y)

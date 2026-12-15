@@ -67,14 +67,16 @@ else
 fi
 
 # 7. Report.
+# shellcheck disable=SC1091
+[ -f .env ] && set -a && . ./.env && set +a # surface GVOS_ADMIN_TOKEN etc.
 STATS=$(curl -s http://127.0.0.1:${GVOS_API_PORT:-28080}/v1/stats)
 echo
 echo "=============================================="
 echo " gvos demo is up."
 echo "----------------------------------------------"
 echo " Admin console : gvos-console (separate repo; core serves no UI)"
-echo " Admin token   : dev-admin-token (legacy; deprecated once a key"
-echo "                 is set - create one: POST /v1/admin/keys)"
+echo " Admin API key : ${GVOS_ADMIN_TOKEN:-<unset; check deploy/.env>} (bootstrap key;"
+echo "                 rotate via POST /v1/admin/keys)"
 echo " SIP endpoint  : udp/tcp 127.0.0.1:5060"
 echo " SIP over WSS  : wss://127.0.0.1:4444 (self-signed)"
 echo " API health    : http://127.0.0.1:${GVOS_API_PORT:-28080}/healthz"
