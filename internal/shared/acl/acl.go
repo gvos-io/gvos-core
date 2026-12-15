@@ -83,19 +83,21 @@ func (s *Store) Add(k Key) {
 }
 
 // Lookup returns the live key for a presented plaintext. Revoked
-// keys miss. Hit updates LastUsed (best effort; races are fine —
-// this is observability, not authority).
+// keys miss. A hit updates LastUsed (observability, not authority).
+// The whole check-update-copy-out runs under one write-lock hold:
+// the previous RLock-then-poke design let `return *k` copy the
+// struct lock-free while a concurrent Lookup wrote k.LastUsed — a
+// data race on the auth hot path (-race regression, found 2026-12).
+// High-frequency callers that only need existence use Known (RLock).
 func (s *Store) Lookup(plaintext string) (Key, bool) {
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	k, ok := s.keys[HashKey(plaintext)]
-	s.mu.RUnlock()
 	if !ok || k.RevokedAt != nil {
 		return Key{}, false
 	}
 	now := time.Now()
-	s.mu.Lock()
 	k.LastUsed = &now
-	s.mu.Unlock()
 	return *k, true
 }
 
